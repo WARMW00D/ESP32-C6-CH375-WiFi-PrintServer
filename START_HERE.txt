@@ -1,0 +1,5 @@
+V0.1.7 — ESP32-C6 + CH375B
+Source-only / Только исходники.
+Сборка: LOCAL_TEST_ru.md / Build: LOCAL_TEST_en.md
+A4, монохром / monochrome, 600/300 dpi, P2015d duplex.
+Разработка завершена; только исправления багов. / Bug fixes only.

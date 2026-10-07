@@ -41,6 +41,7 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
+#include "MobilePrint.h"
 #include "esp_wifi.h"
 #include "esp_eap_client.h"
 
@@ -51,6 +52,13 @@
 #endif
 
 #include <Adafruit_NeoPixel.h>
+
+// One IPP engine; platform callbacks keep USB ownership in the main loop.
+bool mobileWrite(const uint8_t *data, size_t len);
+bool mobileReady();
+bool mobileFlush();
+void mobileActivity(bool active);
+mobileprint::Server mobileIpp(mobileWrite, mobileReady, mobileFlush, mobileActivity);
 
 // ==================== НАСТРОЙКИ ЖЕЛЕЗА ====================
 
@@ -782,7 +790,7 @@ void recomputeIdleLedState() {
 // предполагалось). Статус остаётся чисто информационным — для LED и
 // дашборда, а не как автоматический блокиратор заданий.
 bool printerCanAcceptJob() {
-  return printerReady && !jobInProgress;
+  return printerReady && !jobInProgress && !mobileIpp.busy();
 }
 
 // ==================== PJL: ОПРОС СТАТУСА ПРИНТЕРА ====================
@@ -791,7 +799,7 @@ int lastLoggedPjlCode = -999;
 String lastLoggedPjlDisplay = "\x01"; // заведомо непохоже на реальный DISPLAY
 
 void pollPrinterStatus() {
-  if (!printerReady || !printerHasInEndpoint || jobInProgress) return;
+  if (!printerReady || !printerHasInEndpoint || jobInProgress || mobileIpp.busy()) return;
   if (millis() - lastPjlPollMs < 2000) return; // раз в пару секунд, как на ESP32-S3
   lastPjlPollMs = millis();
 
@@ -1121,9 +1129,14 @@ button.wide{margin-top:10px;width:100%;padding:10px;background:#3b82f6;color:#ff
   <div class="foot" id="l_footnote">Both protocols (Raw and LPR) work at the same time on this board — there is no difference in print quality.</div>
 </div>
 
+<div class="card instructions">
+  <h3>Android / Poco · IPP</h3>
+  <ol id="l_androidSteps"></ol>
+</div>
 <script>
 const dict = {
   en: {
+    androidSteps: ["Connect the phone to the same Wi-Fi network or the ESP32 access point.", "Search Android settings for Printing and enable the Default Print Service or Mopria Print Service.", "Open a document → Print → HP P2015 ESP32. If discovery fails, add the printer by IP: <b>{ip}</b>.", "Choose A4, monochrome, one copy and one-sided printing. Server resolution is 600 dpi (300 dpi also supported).", "Experimental Android support: phone testing required. AirPrint and Bluetooth are not enabled yet."],
     title:"ESP32 Print Server", subtitle:"WiFi → USB bridge", printerCard:"Printer",
     status:"Status", manufacturer:"Manufacturer", model:"Model", serial:"Serial number",
     usbCard:"USB Connection", status2:"Status", devAddr:"Device address", bulkOut:"Bulk OUT",
@@ -1156,6 +1169,7 @@ const dict = {
     ]
   },
   ru: {
+    androidSteps: ["Подключите телефон к той же Wi-Fi сети или точке доступа ESP32.", "В настройках Android найдите «Печать» и включите стандартную службу печати или Mopria Print Service.", "Откройте документ → Печать → HP P2015 ESP32. Если принтер не найден, добавьте его по IP: <b>{ip}</b>.", "Выберите A4, чёрно-белую печать, один экземпляр и одностороннюю печать. Разрешение сервера — 600 dpi (300 dpi also supported).", "Экспериментальная поддержка Android: требуется проверка на телефоне. AirPrint и Bluetooth пока не включены."],
     title:"ESP32 Print Server", subtitle:"WiFi → USB мост", printerCard:"Принтер",
     status:"Статус", manufacturer:"Производитель", model:"Модель", serial:"Серийный номер",
     usbCard:"USB-подключение", status2:"Статус", devAddr:"Адрес устройства", bulkOut:"Bulk OUT",
@@ -1212,6 +1226,7 @@ function applyLang(){
   document.getElementById('langBtn').textContent = lang === 'ru' ? 'EN' : 'RU';
   fillSteps(document.getElementById('l_winSteps'), d.winSteps);
   fillSteps(document.getElementById('l_macSteps'), d.macSteps);
+  fillSteps(document.getElementById('l_androidSteps'), d.androidSteps);
 }
 
 function toggleLang(){ lang = lang === 'ru' ? 'en' : 'ru'; localStorage.setItem('psLang', lang); applyLang(); }
@@ -1264,6 +1279,7 @@ function refresh(){
 
     fillSteps(document.getElementById('l_winSteps'), d.winSteps);
     fillSteps(document.getElementById('l_macSteps'), d.macSteps);
+  fillSteps(document.getElementById('l_androidSteps'), d.androidSteps);
   }).catch(()=>{});
 }
 applyLang();
@@ -1316,6 +1332,10 @@ small{color:#64748b}
 </div>
 <button type="submit" id="l_submit">Save and connect</button>
 </form>
+<div class="card instructions">
+  <h3>Android / Poco · IPP</h3>
+  <ol id="l_androidSteps"></ol>
+</div>
 <script>
 const dict = {
   en: {ssid:"Network (SSID)", scanOpt:"-- scan --", pass:"Password",
@@ -1493,6 +1513,11 @@ void serveLprClients();
 void startConfigPortal() {
   WiFi.mode(WIFI_AP);
   WiFi.softAP("CH375-PrintServer-Setup", "12345678");
+  rawServer.begin();
+  lprServer.begin();
+  mobileIpp.begin();
+  MDNS.end();
+  if (MDNS.begin("ESP32-C6-PrintServer")) mobileIpp.advertise("ESP32-C6-PrintServer");
   Serial.println("[AP] Точка доступа поднята: 192.168.4.1");
   currentLedState = LED_STATE_AP_CONFIG;
   webPortalBegin();
@@ -1500,6 +1525,7 @@ void startConfigPortal() {
     configServer.handleClient();
     checkResetButton(); // также обновляет LED каждую итерацию
     checkPrinterConnection();
+    mobileIpp.poll();
     servePrintClients();
     serveLprClients();
     delay(2);
@@ -1725,6 +1751,17 @@ void serveLprClients() {
   handleLprClient(client);
 }
 
+bool mobileWrite(const uint8_t *data, size_t len) { return sendToPrinter(data, len); }
+bool mobileReady() { return printerReady && !jobInProgress; }
+bool mobileFlush() {
+  return printerReady && ch375DoBulkOutTransfer(printerOutEndpoint, nullptr, 0);
+}
+void mobileActivity(bool active) {
+  jobInProgress = active;
+  if (active) currentLedState = LED_STATE_PRINTING;
+  else recomputeIdleLedState();
+}
+
 // ==================== SETUP / LOOP ====================
 
 void setup() {
@@ -1776,6 +1813,7 @@ void setup() {
 
   if (MDNS.begin("ESP32-C6-PrintServer")) {
     MDNS.addService("http", "tcp", 80);
+    mobileIpp.advertise("ESP32-C6-PrintServer");
     Serial.println("[mDNS] Доступно как ESP32-C6-PrintServer.local");
   }
 
@@ -1784,6 +1822,7 @@ void setup() {
 
   rawServer.begin();
   lprServer.begin();
+  mobileIpp.begin();
   Serial.printf("[TCP] RAW print server слушает порт %u\n", RAW_PORT);
   Serial.printf("[TCP] LPR/LPD print server слушает порт %u\n", LPR_PORT);
 }
@@ -1791,11 +1830,18 @@ void setup() {
 void loop() {
   checkResetButton();
   if (WiFi.status() != WL_CONNECTED) {
+    mobileIpp.abort();
     Serial.println("[WiFi] Соединение потеряно, переподключаемся...");
     if (!connectWiFi()) startConfigPortal();
+    MDNS.end();
+    if (MDNS.begin("ESP32-C6-PrintServer")) {
+      MDNS.addService("http", "tcp", 80);
+      mobileIpp.advertise("ESP32-C6-PrintServer");
+    }
   }
   checkPrinterConnection();
   pollPrinterStatus();
+  mobileIpp.poll();
   configServer.handleClient();
   ssdpLoop();
   servePrintClients();

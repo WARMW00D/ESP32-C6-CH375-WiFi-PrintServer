@@ -2,6 +2,25 @@
 
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
+## Project status — V0.1.7
+
+Feature development is complete. This project is now in **bug-fix maintenance only**. Report bugs through GitHub Issues; the repository remains writable for fixes.
+
+V0.1.7 contains the latest V0.1.6 IPP fixes: 600 dpi by default, optional 300 dpi, and HP P2015d automatic duplex. The user physically validated the shared profile on ESP32-S3; the C6 port passes host tests but still needs hardware validation of these latest changes.
+
+### Limitations
+
+- ESP32-C6 requires an external CH375B; its USB Serial/JTAG peripheral is not a printer USB Host. CH375 uses full-speed USB and 64-byte endpoint buffers; throughput depends on the bus, firmware and printer.
+- RAW/LPR forward the vendor driver's bytes unchanged. Other vendors depend on USB Printer Class compatibility and drivers capable of sending jobs through a network port.
+- IPP conversion targets HP P2015/P2015d PCL 5: A4, monochrome, 300/600 dpi, one copy and one active job. Color and universal PDF/PostScript/PCL XL conversion are not implemented.
+- CAPT and other proprietary host-based protocols are not converted; operation through a plain RAW/LPR bridge is not guaranteed.
+- AirPrint/URF, automatic Windows driver installation/WSD and Bluetooth printing are not implemented in this branch. ESP32-C6 supports BLE but not Classic Bluetooth/SPP.
+- No large-job spooling or full print queue. RAW/LPR block the main loop during transfer; cancellation cannot retract pages already sent.
+- IPP completion means USB transfer completion, not confirmed physical output. PJL status requires a compatible printer.
+- RAW/LPR/IPP ports are not protected by the web portal password; use a trusted LAN.
+- This release contains sources. Old binaries are excluded; build the current sources in Arduino IDE.
+
+
 Turn a plain USB printer into a WiFi network printer using an ESP32-C6
 Super Mini paired with a **CH375B** external USB Host controller chip —
 no Raspberry Pi, no dedicated PC required.
@@ -19,6 +38,32 @@ wirelessly.
 Built and tested against, for example, an **HP LaserJet P2015**, but
 should work with any printer exposing a standard bidirectional USB
 Printer Class (07/01) interface.
+
+## Experimental Android printing (IPP)
+
+The new endpoint `ipp://BOARD_IP:631/ipp/print` accepts **PWG Raster** and
+converts scanlines into PCL 5 for **HP LaserJet P2015**. It advertises
+`_ipp._tcp` via mDNS. Android Default Print Service / Mopria compatibility
+requires phone testing; no Mopria or IPP Everywhere certification is claimed.
+
+Current scope: **A4 portrait, 600 dpi default (300 supported), monochrome, simplex or P2015d duplex, one copy, one active job**,
+including multi-page documents. Supported PWG types are `black_1`,
+`sgray_1` and `sgray_8`, with ordered dithering for gray and 6.35 mm margins.
+
+Connect the phone to the same Wi-Fi network or the ESP32 access point,
+enable Android Default Print Service or Mopria, and select **HP P2015 ESP32**.
+Add the board's IP manually if discovery fails. Start with
+`tests/test-page.pdf`; see [LOCAL_TEST_en.md](LOCAL_TEST_en.md).
+
+IPP owns USB while a job is active, preventing RAW/LPR/PJL interleaving.
+IPP status/cancel sockets are serviced between raster rows. Existing RAW/LPR
+handlers still block the main loop during their jobs; individual USB row
+writes and the final flush can wait for the printer.
+
+**AirPrint, Bluetooth and native PDF/JPEG input are not implemented.** The Android print service must rasterize PDFs. Cancellation
+cannot retract pages already sent or printed. A completed IPP job means the
+USB transfer succeeded, not that physical paper output was confirmed.
+The portal password does not protect port 631.
 
 ## Features
 
@@ -138,7 +183,7 @@ Board settings used during development:
 | Board | ESP32C6 Dev Module |
 | USB CDC On Boot | Enabled |
 | Flash Size | 4MB (or match your module) |
-| Partition Scheme | Default 4MB with spiffs |
+| Partition Scheme | No OTA (2MB APP/2MB SPIFFS) |
 
 ## Libraries
 
@@ -185,6 +230,9 @@ This project was built collaboratively with **[Claude](https://claude.com)**
 (Anthropic) — from wiring up the CH375B in parallel mode and chasing down
 a subtle endpoint-masking bug that silently blocked all bulk-IN transfers,
 through the web dashboard, bilingual UI, and status LED. 🤖
+
+
+IPP/PWG Raster → PCL 5 additions, 600 dpi and duplex fixes, host tests and documentation were developed with **[OpenAI ChatGPT / Codex](https://openai.com/chatgpt/)**. WARMW00D provides hardware validation and feedback. Credit to Claude for the original hardware implementation is retained.
 
 ## License
 
