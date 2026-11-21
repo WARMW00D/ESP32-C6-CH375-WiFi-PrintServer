@@ -1,5 +1,5 @@
 {
-  "base_commit": "85c3fb5008875e81916c940c1aba55169f9e8904",
+  "base_commit": "716e03b1fa29cbfd54bd899eb9eece762b848d1e",
   "arduino_core": "3.3.10",
   "fqbn": "esp32:esp32:esp32c6:CDCOnBoot=cdc,PartitionScheme=no_ota",
   "libraries": {
@@ -11,13 +11,14 @@
   "scope": "Experimental IPP / A4 portrait / 600 dpi default (300 supported) / monochrome / simplex or HP P2015d duplex / one copy",
   "hardware_tested": false,
   "source_sha256": {
-    "esp32-c6-ch375-printserver.ino": "c00c46aae7838b9ae7ac2efb22264f8c5f855a9d809dbed4557bb5fa97bcc7c5",
-    "PwgRaster.h": "a659748925c7ac9da06914b2d4b8c2c9a79c1a31b42b2b1327d7f0645e6c345d",
+    "esp32-c6-ch375-printserver.ino": "9f3f821396b3171ee7fb435aaa909f62c296dbb2bb223bdf2282d99160ea2e7b",
+    "PwgRaster.h": "20285829bcb72815505cd537dbb6552a8354e10840a0c3e7c31a8110c0c0a29b",
     "IppCodec.h": "3483499d81f2b7f561a3fa1e021702bec1bc8f37b2f6843af05989f6c4aee23a",
-    "MobilePrint.h": "570373972764324d43df07a682d4866a8d04c8cf945e21370de1428563578242"
+    "MobilePrint.h": "214b3f9710731ccfb8119c108e83c98cf9f6e8b8cc912dbbbdff579cd710bba7"
   },
-  "version": "V0.1.7",
+  "version": "V0.1.8",
   "maintenance": "bug-fixes-only",
   "firmware_binaries_included": false,
-  "latest_firmware_build_verified": false
+  "latest_firmware_build_verified": false,
+  "verification": "Host tests (ASan/UBSan) incl. CUPS fixture; PCL output bit-identical to V0.1.7 on CUPS and Ghostscript pages; sketch syntax-checked with g++ against Arduino API stubs, not built with arduino-cli."
 }

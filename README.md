@@ -2,11 +2,11 @@
 
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
-## Project status — V0.1.7
+## Project status — V0.1.8
 
 Feature development is complete. This project is now in **bug-fix maintenance only**. Report bugs through GitHub Issues; the repository remains writable for fixes.
 
-V0.1.7 contains the latest V0.1.6 IPP fixes: 600 dpi by default, optional 300 dpi, and HP P2015d automatic duplex. The user physically validated the shared profile on ESP32-S3; the C6 port passes host tests but still needs hardware validation of these latest changes.
+V0.1.8 is a reliability and speed update: IPP raster is sent PCL-compressed (PackBits) with white rows skipped, the setup access point gets a per-board password and returns to the home network by itself, and the portal password now also protects the WiFi settings. See CHANGELOG.md. V0.1.7 already contained 600 dpi by default, optional 300 dpi and HP P2015d automatic duplex. Host tests pass; V0.1.8 still needs hardware validation on the C6.
 
 ### Limitations
 
@@ -107,11 +107,15 @@ The portal password does not protect port 631.
   printing (green, fast blink), reset button held (red, blink — overrides
   everything else), and printer error / status unknown (yellow, blink).
 - **Optional 0.91" I2C OLED status display** (SSD1306, 128×32) — off by
-  default, enabled with a single `#define` at the top of the sketch.
+  default, enabled with a single `#define` at the top of the sketch. To
+  protect it from burn-in the panel switches off after 5 minutes without
+  any change on screen and turns back on as soon as something changes.
 - **Config-portal-first fallback** — on first boot, or whenever the
   configured WiFi network is unreachable, the board starts its own access
   point and stays fully usable as a printer through it, no home network
-  required.
+  required. While in this mode it retries the saved network every two
+  minutes (never during a print job) and switches back by itself, so a
+  router reboot does not leave the board stuck in setup mode.
 
 ## Hardware
 
@@ -204,7 +208,9 @@ Board settings used during development:
    TXD strapping resistor and CS# to ground.
 2. Install the board settings above in Arduino IDE and flash the sketch.
 3. On first boot the board starts an access point called
-   `CH375-PrintServer-Setup` (password `12345678`). **You can print right
+   `CH375-PrintServer-Setup`. Its password is unique per board (the last
+   8 hex digits of the board's MAC): it is printed in the Serial Monitor at
+   115200 baud on every boot and shown on the optional OLED. **You can print right
    away through this access point** — connect a computer to it and add a
    network printer pointing at `192.168.4.1` (Raw port 9100 or LPR port
    515), no home WiFi required. This also works any time the board can't

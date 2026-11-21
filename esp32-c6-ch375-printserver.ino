@@ -1,8 +1,9 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (v4 — параллельный режим CH375 +
-//  фичи, перенесённые из проекта ESP32-S3-PrintServer: LPR/LPD,
-//  веб-портал со статусом (RU/EN), SSDP/UPnP + mDNS, опрос статуса
-//  принтера по PJL, WPA2-Enterprise, опциональный OLED-дисплей)
+//  esp32-c6-ch375-printserver.ino  (V0.1.8) — WiFi принт-сервер:
+//  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
+//  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
+//  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
+//  опциональный OLED-дисплей. Версия и история: VERSION.txt, CHANGELOG.md.
 //  ----------------------------------------------------------------
 //  ЖЕЛЕЗО (см. даташит CH375, разделы 4, 6.2.1, 7.3, 8.1):
 //    ESP32-C6 Super Mini  <-- 8-бит параллельная шина -->  CH375B  <-- USB -->  принтер
@@ -75,6 +76,20 @@ mobileprint::Server mobileIpp(mobileWrite, mobileReady, mobileFlush, mobileActiv
 #define CH375_A0_PIN 21
 #define CH375_INT_PIN 20
 
+// Experimental faster parallel bus (register writes instead of digitalWrite).
+// Off by default: enable it only after checking the [USB] profile line printed
+// after each job, and keep it off if transfers become unreliable.
+#ifndef CH375_FAST_BUS
+#define CH375_FAST_BUS 0
+#endif
+#if CH375_FAST_BUS
+#include "soc/gpio_reg.h"
+#include "soc/soc.h"
+#define CH375_BUS_DELAY_US 1
+#else
+#define CH375_BUS_DELAY_US 3
+#endif
+
 const uint8_t CH375_D_PINS[8] = {
   CH375_D0_PIN, CH375_D1_PIN, CH375_D2_PIN, CH375_D3_PIN,
   CH375_D4_PIN, CH375_D5_PIN, CH375_D6_PIN, CH375_D7_PIN
@@ -85,6 +100,14 @@ const uint32_t RESET_HOLD_MS = 10000;
 const uint16_t RAW_PORT = 9100;
 const uint16_t LPR_PORT = 515;
 const uint16_t SSDP_PORT = 1900;
+const char *const MDNS_HOST = "ESP32-C6-PrintServer";
+const char *const AP_SSID = "CH375-PrintServer-Setup";
+// RAW/LPR client that keeps the socket open but sends nothing for this long
+// is dropped, otherwise it would block loop() (portal, IPP, reset button).
+const uint32_t JOB_IDLE_TIMEOUT_MS = 60000;
+// In setup-AP mode the saved network is retried this often, for this long.
+const uint32_t STA_RETRY_INTERVAL_MS = 120000;
+const uint32_t STA_RETRY_WINDOW_MS = 20000;
 
 // Встроенный WS2812 RGB LED на этой плате (уже упоминался как занятый GP8).
 #define RGB_LED_PIN 8
@@ -118,6 +141,8 @@ bool oledAvailable = false;
 #define CH375_CMD_CHECK_EXIST    0x06
 #define CH375_CMD_SET_USB_ADDR   0x13
 #define CH375_CMD_SET_USB_MODE   0x15
+#define CH375_CMD_TEST_CONNECT   0x16
+#define CH375_CMD_ABORT_NAK      0x17
 #define CH375_CMD_SET_ENDP6      0x1C
 #define CH375_CMD_SET_ENDP7      0x1D
 #define CH375_CMD_GET_STATUS     0x22
@@ -134,6 +159,7 @@ bool oledAvailable = false;
 
 #define CH375_USB_INT_SUCCESS  0x14
 #define CH375_USB_INT_CONNECT  0x15
+#define CH375_USB_INT_DISCONNECT 0x16
 
 #define CH375_USB_DEVICE_DESCRIPTOR        0x01
 #define CH375_USB_CONFIGURATION_DESCRIPTOR 0x02
@@ -217,6 +243,36 @@ void ch375BusSetInput() {
   for (uint8_t i = 0; i < 8; i++) pinMode(CH375_D_PINS[i], INPUT);
   ch375BusCurrentDir = CH375_BUS_INPUT;
 }
+#if CH375_FAST_BUS
+// Experimental: all CH375 pins are GPIO0..23, so the eight data lines are
+// set with two register writes from a 256-entry table instead of eight
+// digitalWrite() calls, and strobes are driven directly through registers.
+uint32_t ch375DataSetMask[256];
+uint32_t ch375DataPinsMask = 0;
+
+void ch375FastBusInit() {
+  for (uint8_t i = 0; i < 8; i++) ch375DataPinsMask |= 1UL << CH375_D_PINS[i];
+  for (int v = 0; v < 256; v++) {
+    uint32_t m = 0;
+    for (uint8_t i = 0; i < 8; i++) if ((v >> i) & 1) m |= 1UL << CH375_D_PINS[i];
+    ch375DataSetMask[v] = m;
+  }
+}
+inline void ch375PinWrite(uint8_t pin, bool high) {
+  REG_WRITE(high ? GPIO_OUT_W1TS_REG : GPIO_OUT_W1TC_REG, 1UL << pin);
+}
+void ch375BusWrite(uint8_t value) {
+  REG_WRITE(GPIO_OUT_W1TC_REG, ch375DataPinsMask & ~ch375DataSetMask[value]);
+  REG_WRITE(GPIO_OUT_W1TS_REG, ch375DataSetMask[value]);
+}
+uint8_t ch375BusRead() {
+  const uint32_t in = REG_READ(GPIO_IN_REG);
+  uint8_t value = 0;
+  for (uint8_t i = 0; i < 8; i++) if ((in >> CH375_D_PINS[i]) & 1) value |= (1 << i);
+  return value;
+}
+#else
+inline void ch375PinWrite(uint8_t pin, bool high) { digitalWrite(pin, high ? HIGH : LOW); }
 void ch375BusWrite(uint8_t value) {
   for (uint8_t i = 0; i < 8; i++) digitalWrite(CH375_D_PINS[i], (value >> i) & 1);
 }
@@ -225,71 +281,90 @@ uint8_t ch375BusRead() {
   for (uint8_t i = 0; i < 8; i++) if (digitalRead(CH375_D_PINS[i])) value |= (1 << i);
   return value;
 }
+#endif
 
+// Datasheet minimums are tens of nanoseconds (TAS/TIH/TAH 5 ns, TWW/TRW
+// 60 ns); CH375_BUS_DELAY_US keeps a wide margin for long jumper wires.
 void ch375WriteByte(uint8_t value, bool isCommand) {
-  digitalWrite(CH375_A0_PIN, isCommand ? HIGH : LOW);
-  delayMicroseconds(3); // TAS
+  ch375PinWrite(CH375_A0_PIN, isCommand);
+  delayMicroseconds(CH375_BUS_DELAY_US); // TAS
   ch375BusSetOutput();
   ch375BusWrite(value);
-  delayMicroseconds(3); // TIS
-  digitalWrite(CH375_WR_PIN, LOW);
-  delayMicroseconds(3); // TWW
-  digitalWrite(CH375_WR_PIN, HIGH);
-  delayMicroseconds(3); // TIH/TAH
+  delayMicroseconds(CH375_BUS_DELAY_US); // TIS
+  ch375PinWrite(CH375_WR_PIN, false);
+  delayMicroseconds(CH375_BUS_DELAY_US); // TWW
+  ch375PinWrite(CH375_WR_PIN, true);
+  delayMicroseconds(CH375_BUS_DELAY_US); // TIH/TAH
 }
 
 uint8_t ch375ReadByte(bool isCommand) {
-  digitalWrite(CH375_A0_PIN, isCommand ? HIGH : LOW);
-  delayMicroseconds(3); // TAS
+  ch375PinWrite(CH375_A0_PIN, isCommand);
+  delayMicroseconds(CH375_BUS_DELAY_US); // TAS
   ch375BusSetInput();
-  digitalWrite(CH375_RD_PIN, LOW);
-  delayMicroseconds(3); // TON
+  ch375PinWrite(CH375_RD_PIN, false);
+  delayMicroseconds(CH375_BUS_DELAY_US); // TON
   uint8_t value = ch375BusRead();
-  digitalWrite(CH375_RD_PIN, HIGH);
-  delayMicroseconds(3); // TAH
+  ch375PinWrite(CH375_RD_PIN, true);
+  delayMicroseconds(CH375_BUS_DELAY_US); // TAH
   return value;
 }
 
 void ch375SendCommand(uint8_t b) { ch375WriteByte(b, true); }
 void ch375SendData(uint8_t b) { ch375WriteByte(b, false); }
 
-bool ch375Receive(uint8_t &outByte, uint32_t timeoutMs = 1000) {
+// First result byte after a command: the chip needs up to 20 us to execute
+// SET_USB_MODE (TE2) and ~2 us for other commands (TE0). Later bytes of the
+// same result only need TSD (0.6 us), which ch375ReadByte() already covers.
+uint8_t ch375Receive() {
   delayMicroseconds(30);
-  outByte = ch375ReadByte(false);
-  return true;
+  return ch375ReadByte(false);
 }
 
 bool ch375CheckExist(uint8_t testByte) {
   ch375SendCommand(CH375_CMD_CHECK_EXIST);
   ch375SendData(testByte);
-  uint8_t resp;
-  if (!ch375Receive(resp, 500)) return false;
-  return resp == (uint8_t)(~testByte);
+  return ch375Receive() == (uint8_t)(~testByte);
 }
 
 uint8_t ch375GetChipVersion() {
   ch375SendCommand(CH375_CMD_GET_IC_VER);
-  uint8_t resp = 0;
-  ch375Receive(resp, 500);
-  return resp;
+  return ch375Receive();
 }
 
-bool ch375ExecCommand(uint8_t cmd, uint8_t arg, uint32_t timeoutMs = 1000) {
+bool ch375ExecCommand(uint8_t cmd, uint8_t arg) {
   ch375SendCommand(cmd);
   ch375SendData(arg);
-  uint8_t resp;
-  if (!ch375Receive(resp, timeoutMs)) return false;
-  return resp == CH375_CMD_RET_SUCCESS;
+  return ch375Receive() == CH375_CMD_RET_SUCCESS;
+}
+
+// USB_INT_CONNECT, USB_INT_DISCONNECT or USB_INT_USB_READY; 0 = not ready yet.
+uint8_t ch375TestConnect() {
+  ch375SendCommand(CH375_CMD_TEST_CONNECT);
+  return ch375Receive();
+}
+
+// When a transfer times out on our side, the CH375 keeps retrying NAKs in
+// hardware (datasheet 5.11) and is still busy. Without ABORT_NAK the next
+// command (often the first packet of a print job) lands on a busy chip.
+// A late completion interrupt is read and discarded.
+void ch375AbortNak() {
+  ch375SendCommand(CH375_CMD_ABORT_NAK);
+  delayMicroseconds(50);
+  if (digitalRead(CH375_INT_PIN) == LOW) {
+    ch375SendCommand(CH375_CMD_GET_STATUS);
+    ch375Receive();
+  }
 }
 
 bool ch375WaitInterrupt(uint8_t &status, uint32_t timeoutMs = 3000) {
   unsigned long start = millis();
   while (digitalRead(CH375_INT_PIN) != LOW) {
-    if (millis() - start > timeoutMs) return false;
+    if (millis() - start > timeoutMs) { ch375AbortNak(); return false; }
     yield();
   }
   ch375SendCommand(CH375_CMD_GET_STATUS);
-  return ch375Receive(status, timeoutMs);
+  status = ch375Receive();
+  return true;
 }
 
 bool ch375GetDescriptor(uint8_t descriptorType) {
@@ -298,6 +373,18 @@ bool ch375GetDescriptor(uint8_t descriptorType) {
   uint8_t status;
   if (!ch375WaitInterrupt(status)) return false;
   return status == CH375_USB_INT_SUCCESS;
+}
+
+// Reads the data block of the current interrupt endpoint and returns its real
+// length (descriptors and bulk IN replies both use this).
+uint8_t ch375RdUsbDataInto(uint8_t *buf, uint8_t maxLen) {
+  ch375SendCommand(CH375_CMD_RD_USB_DATA);
+  uint8_t len = ch375Receive();
+  for (uint8_t i = 0; i < len; i++) {
+    uint8_t data = ch375ReadByte(false);
+    if (i < maxLen) buf[i] = data;
+  }
+  return len > maxLen ? maxLen : len;
 }
 
 // ЭКСПЕРИМЕНТАЛЬНО: чтение строкового дескриптора (Manufacturer/Product/
@@ -329,32 +416,6 @@ bool ch375GetStringDescriptor(uint8_t index, char *out, size_t outSize) {
   return o > 0;
 }
 
-void ch375RdUsbData(uint8_t *buf, uint8_t maxLen) {
-  ch375SendCommand(CH375_CMD_RD_USB_DATA);
-  uint8_t len = 0;
-  ch375Receive(len, 500);
-  for (uint8_t i = 0; i < len; i++) {
-    uint8_t data = 0;
-    ch375Receive(data, 500);
-    if (i < maxLen) buf[i] = data;
-  }
-}
-
-// Как ch375RdUsbData, но возвращает реальную длину полученных данных —
-// нужно для чтения ответов через bulk IN (PJL-статус), где длина заранее
-// не известна.
-uint8_t ch375RdUsbDataInto(uint8_t *buf, uint8_t maxLen) {
-  ch375SendCommand(CH375_CMD_RD_USB_DATA);
-  uint8_t len = 0;
-  ch375Receive(len, 500);
-  for (uint8_t i = 0; i < len; i++) {
-    uint8_t data = 0;
-    ch375Receive(data, 500);
-    if (i < maxLen) buf[i] = data;
-  }
-  return len > maxLen ? maxLen : len;
-}
-
 void ch375WrUsbData(const uint8_t *buf, uint8_t len) {
   ch375SendCommand(CH375_CMD_WR_USB_DATA7);
   ch375SendData(len);
@@ -377,20 +438,38 @@ bool ch375IssueToken(uint8_t targetEndpoint, uint8_t pid, uint32_t waitMs = 2000
   // CH375 сам, аппаратно, бесконечно ретраит NAK от устройства (раздел
   // 5.11 даташита) — прерывание придёт только когда реально закончит,
   // успехом или настоящей ошибкой. Поэтому один длинный вызов ожидания,
-  // а не повторная отправка ISSUE_TOKEN снаружи.
+  // а не повторная отправка ISSUE_TOKEN снаружи. Если ждать дольше waitMs,
+  // ch375WaitInterrupt() сам останавливает ретраи через ABORT_NAK.
   if (!ch375WaitInterrupt(status, waitMs)) return false;
   return status == CH375_USB_INT_SUCCESS;
 }
 
+// Where the time of a print job goes: writing bytes into the CH375 over the
+// parallel bus versus waiting for the USB transaction (printer NAKs included).
+// Printed after every job, so bus tweaks can be judged by numbers.
+struct UsbProfile { uint32_t packets, busUs, waitUs; } usbProfile = {0, 0, 0};
+
+void usbProfileReset() { usbProfile = {0, 0, 0}; }
+void usbProfilePrint() {
+  if (!usbProfile.packets) return;
+  Serial.printf("[USB] Профиль: %lu пакетов; запись в CH375 %lu мс (%lu мкс/пакет), ожидание USB %lu мс (%lu мкс/пакет)\n",
+                (unsigned long)usbProfile.packets,
+                (unsigned long)(usbProfile.busUs / 1000), (unsigned long)(usbProfile.busUs / usbProfile.packets),
+                (unsigned long)(usbProfile.waitUs / 1000), (unsigned long)(usbProfile.waitUs / usbProfile.packets));
+}
+
 bool ch375DoBulkOutTransfer(uint8_t targetEndpoint, const uint8_t *buf, uint8_t len) {
   if (len > 64) return false;
+  const uint32_t t0 = micros();
   ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7, ch375ToggleSend);
   ch375WrUsbData(buf, len);
-  if (ch375IssueToken(targetEndpoint, USB_PID_OUT, 20000)) {
-    ch375ToggleSend = !ch375ToggleSend;
-    return true;
-  }
-  return false;
+  const uint32_t t1 = micros();
+  const bool ok = ch375IssueToken(targetEndpoint, USB_PID_OUT, 20000);
+  usbProfile.packets++;
+  usbProfile.busUs += t1 - t0;
+  usbProfile.waitUs += micros() - t1;
+  if (ok) ch375ToggleSend = !ch375ToggleSend;
+  return ok;
 }
 
 // Bulk IN — для чтения ответов принтера (PJL-статус). waitMs короткий и
@@ -418,7 +497,7 @@ bool ch375ResetAndGetDeviceDescriptor(USBDeviceDescriptor *result) {
   delay(200);
 
   if (!ch375GetDescriptor(CH375_USB_DEVICE_DESCRIPTOR)) return false;
-  ch375RdUsbData((uint8_t *)result, sizeof(USBDeviceDescriptor));
+  ch375RdUsbDataInto((uint8_t *)result, sizeof(USBDeviceDescriptor));
 
   return result->bLength >= 18
       && result->bDescriptorType == CH375_USB_DEVICE_DESCRIPTOR
@@ -440,7 +519,7 @@ bool ch375SetAddress(uint8_t address) {
 
 bool ch375GetFullConfigurationDescriptor(USBConfigurationDescriptorFull *result) {
   if (!ch375GetDescriptor(CH375_USB_CONFIGURATION_DESCRIPTOR)) return false;
-  ch375RdUsbData((uint8_t *)result, sizeof(USBConfigurationDescriptorFull));
+  ch375RdUsbDataInto((uint8_t *)result, sizeof(USBConfigurationDescriptorFull));
   return result->configuration.bDescriptorType == CH375_USB_CONFIGURATION_DESCRIPTOR
       && result->configuration.bNumInterfaces >= 1
       && result->interface.bDescriptorType == CH375_USB_INTERFACE_DESCRIPTOR
@@ -455,10 +534,6 @@ bool ch375SetConfiguration(uint8_t configuration) {
   return status == CH375_USB_INT_SUCCESS;
 }
 
-void ch375ResetChip() {
-  // Намеренно пусто — RST чипа это выход, не вход, внешний сброс не нужен.
-}
-
 // ==================== ГЛОБАЛЬНЫЕ ОБЪЕКТЫ ====================
 
 WiFiServer rawServer(RAW_PORT);
@@ -471,6 +546,7 @@ String savedSsid, savedPassword;
 bool savedIsEnterprise = false;
 String savedEapIdentity, savedEapUsername, savedEapPassword;
 String portalPassword; // пусто = защита портала выключена
+String apPassword;     // уникальный для платы, из MAC; см. makeApPassword()
 
 volatile bool printerReady = false;
 volatile bool jobInProgress = false; // печать идёт прямо сейчас — не лезем с PJL-опросом
@@ -646,6 +722,16 @@ bool initPrinter(bool verbose = true) {
   return true;
 }
 
+void markPrinterDisconnected() {
+  printerReady = false;
+  printerHasInEndpoint = false;
+  printerStatusCode = -1;
+  printerStatusDisplay = "";
+  printerStatusOnline = false;
+  printerManufacturer = ""; printerModel = ""; printerSerial = ""; printerUsbAddress = 0;
+  recomputeIdleLedState();
+}
+
 void checkPrinterConnection() {
   static unsigned long lastCheckMs = 0;
   static unsigned long lastEnumAttemptMs = 0;
@@ -676,16 +762,17 @@ void checkPrinterConnection() {
     recomputeIdleLedState();
   } else if (!alive && printerReady) {
     Serial.println("[USB] Связь с CH375 потеряна — сбрасываем состояние принтера.");
-    printerReady = false;
-    printerHasInEndpoint = false;
-    printerStatusCode = -1;
-    printerStatusDisplay = "";
-    printerStatusOnline = false;
-    printerManufacturer = ""; printerModel = ""; printerSerial = ""; printerUsbAddress = 0;
     enumFailStreak = 0;
-    recomputeIdleLedState();
+    markPrinterDisconnected();
   } else if (alive && printerReady) {
     enumFailStreak = 0;
+    // CHECK_EXIST only proves the CH375 itself is alive. TEST_CONNECT tells
+    // whether the printer is still on the USB bus, so a printer that was
+    // switched off is noticed now instead of on the next failed transfer.
+    if (ch375TestConnect() == CH375_USB_INT_DISCONNECT) {
+      Serial.println("[USB] Принтер отключён или выключен.");
+      markPrinterDisconnected();
+    }
   }
 }
 
@@ -764,6 +851,11 @@ void updateLed() {
   if (blink && altColor != 0) finalColor = on ? color : altColor;
   else finalColor = on ? color : 0;
 
+  // show() streams the WS2812 frame every time; only do it when the colour
+  // actually changes instead of on every loop() pass and every 512 RAW bytes.
+  static uint32_t shownColor = 0xFFFFFFFF;
+  if (finalColor == shownColor) return;
+  shownColor = finalColor;
   pixel.setPixelColor(0, finalColor);
   pixel.show();
 }
@@ -771,24 +863,23 @@ void updateLed() {
 // Пересчитывает "фоновое" состояние по актуальному факту WiFi+принтера.
 // Вызывается после: подключения к WiFi, изменения состояния принтера,
 // обновления PJL-статуса, завершения задания печати.
+bool pjlStatusIsReady(int code) {
+  return code == 0 || code == 10001;
+}
+
 void recomputeIdleLedState() {
   if (WiFi.status() != WL_CONNECTED) return; // о подключении сигнализирует сам connectWiFi()
   if (!printerReady) { currentLedState = LED_STATE_WAITING_PRINTER; return; }
-  // CODE=0 — единственный однозначный маркер "всё в порядке" у PJL HP;
-  // любое другое значение (включая -1 "статус не определён", если
-  // опрос ещё не проходил или принтер не поддерживает bulk IN) — сигнал
-  // не начинать новую печать, пока не прояснится.
-  if (printerHasInEndpoint && printerStatusCode != 0) { currentLedState = LED_STATE_PRINTER_ERROR; return; }
+  // CODE=0 and CODE=10001 both mean ready for this printer.
+  // Unknown/unavailable codes remain informational warnings only.
+  if (printerHasInEndpoint && !pjlStatusIsReady(printerStatusCode)) { currentLedState = LED_STATE_PRINTER_ERROR; return; }
   currentLedState = LED_STATE_IDLE_READY;
 }
 
 // Принтер готов принять новое задание: аппаратно на связи и не занят
-// другим заданием прямо сейчас. ВАЖНО: сюда намеренно НЕ подмешан PJL-
-// статус — опрос через bulk IN пока не проверен настолько, чтобы им
-// блокировать реальную печать (SET_ENDP6, используемый для toggle-бита
-// приёма, не задокументирован официально и может работать не так, как
-// предполагалось). Статус остаётся чисто информационным — для LED и
-// дашборда, а не как автоматический блокиратор заданий.
+// другим заданием прямо сейчас. PJL-статус сюда намеренно не подмешан:
+// принтеры без ответа на @PJL INFO STATUS иначе не печатали бы никогда.
+// Статус информационный — для LED и дашборда.
 bool printerCanAcceptJob() {
   return printerReady && !jobInProgress && !mobileIpp.busy();
 }
@@ -800,7 +891,9 @@ String lastLoggedPjlDisplay = "\x01"; // заведомо непохоже на 
 
 void pollPrinterStatus() {
   if (!printerReady || !printerHasInEndpoint || jobInProgress || mobileIpp.busy()) return;
-  if (millis() - lastPjlPollMs < 2000) return; // раз в пару секунд, как на ESP32-S3
+  // Every query is a real USB job for the printer (its lamp blinks) and holds
+  // the bus; 10 s is enough for the dashboard and the LED.
+  if (millis() - lastPjlPollMs < 10000) return;
   lastPjlPollMs = millis();
 
   const char query[] = "\x1B%-12345X@PJL INFO STATUS\n\x1B%-12345X";
@@ -814,7 +907,11 @@ void pollPrinterStatus() {
     if (!ch375DoBulkInTransfer(printerInEndpoint, buf, sizeof(buf), &got, 250)) break;
     if (got == 0) break;
     for (uint8_t i = 0; i < got; i++) response += (char)buf[i];
-    if (got < sizeof(buf)) break; // короткий пакет = конец ответа
+    // A PJL reply ends with a form feed (0x0C). Stop there, so no tail is left
+    // in the printer to be read as the start of the next reply.
+    if (response.indexOf('\f') >= 0) break;
+    // Fallback for printers without the trailing form feed.
+    if (got < sizeof(buf) && response.indexOf("ONLINE=") >= 0) break;
   }
 
   if (response.length() == 0) {
@@ -842,8 +939,9 @@ void pollPrinterStatus() {
   if (changed) {
     lastLoggedPjlCode = printerStatusCode;
     lastLoggedDisplay = printerStatusDisplay;
-    if (printerStatusCode == 0) {
-      Serial.printf("[PJL] CODE=0 -> в норме | Сырой ответ (%u байт): %s\n", response.length(), response.c_str());
+    if (pjlStatusIsReady(printerStatusCode)) {
+      Serial.printf("[PJL] CODE=%d -> в норме | Сырой ответ (%u байт): %s\n",
+                    printerStatusCode, response.length(), response.c_str());
     } else {
       Serial.printf("[PJL] CODE=%d -> ЕСТЬ ПРОБЛЕМА | Сырой ответ (%u байт): %s\n",
                     printerStatusCode, response.length(), response.c_str());
@@ -884,12 +982,9 @@ void checkResetButton() {
 
 // ==================== WiFi ====================
 
-bool connectWiFi() {
-  if (savedSsid.length() == 0) return false;
-  Serial.printf("[WiFi] Подключение к \"%s\" ...\n", savedSsid.c_str());
-  currentLedState = LED_STATE_WIFI_CONNECTING;
-  WiFi.mode(WIFI_STA);
-
+// Starts (does not wait for) a connection to the saved network. Used both by
+// connectWiFi() and by the setup portal when it retries in the background.
+void beginStaConnection() {
   if (savedIsEnterprise) {
     esp_eap_client_set_identity((uint8_t *)savedEapIdentity.c_str(), savedEapIdentity.length());
     esp_eap_client_set_username((uint8_t *)savedEapUsername.c_str(), savedEapUsername.length());
@@ -899,6 +994,14 @@ bool connectWiFi() {
   } else {
     WiFi.begin(savedSsid.c_str(), savedPassword.c_str());
   }
+}
+
+bool connectWiFi() {
+  if (savedSsid.length() == 0) return false;
+  Serial.printf("[WiFi] Подключение к \"%s\" ...\n", savedSsid.c_str());
+  currentLedState = LED_STATE_WIFI_CONNECTING;
+  WiFi.mode(WIFI_STA);
+  beginStaConnection();
 
   int retries = 30;
   while (WiFi.status() != WL_CONNECTED && retries-- > 0) {
@@ -909,6 +1012,8 @@ bool connectWiFi() {
   Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf("[WiFi] Подключено. IP: %s\n", WiFi.localIP().toString().c_str());
+    // Modem sleep noticeably slows TCP receive; the board is USB-powered.
+    WiFi.setSleep(false);
     recomputeIdleLedState();
     return true;
   }
@@ -926,6 +1031,9 @@ void ssdpBegin() {
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
   ssdpUuid = String(uuidBuf);
 
+  // Called again after every reconnect: the multicast membership belongs to
+  // the old connection, so the socket is reopened on the new one.
+  ssdpUdp.stop();
   ssdpUdp.beginMulticast(IPAddress(239, 255, 255, 250), SSDP_PORT);
   Serial.printf("[SSDP] Слушаю multicast 239.255.255.250:%u, UUID=%s\n", SSDP_PORT, ssdpUuid.c_str());
 }
@@ -991,31 +1099,63 @@ void oledInit() {
   oled.setTextColor(SSD1306_WHITE);
   oled.setTextSize(1);
   oled.setCursor(0, 0);
+  // The built-in Adafruit_GFX font has no Cyrillic glyphs: Latin text only.
   oled.println("CH375 Print Server");
-  oled.println("Запуск...");
+  oled.println("Starting...");
   oled.display();
 }
+
+// Burn-in protection: a static picture is kept for OLED_IDLE_OFF_MS only.
+// The panel is switched off (SSD1306 sleep, framebuffer kept) and comes back
+// on by itself as soon as anything shown on it changes.
+const uint32_t OLED_IDLE_OFF_MS = 5UL * 60UL * 1000UL;
 
 void oledUpdate() {
   if (!oledAvailable) return;
   static unsigned long lastUpdateMs = 0;
+  static unsigned long lastChangeMs = 0;
+  static String shownText;
+  static bool panelOn = true;
   if (millis() - lastUpdateMs < 1000) return;
   lastUpdateMs = millis();
 
-  oled.clearDisplay();
-  oled.setCursor(0, 0);
+  String text;
+  const bool apScreen = WiFi.status() != WL_CONNECTED && (WiFi.getMode() & WIFI_AP);
   if (WiFi.status() == WL_CONNECTED) {
-    oled.println(WiFi.localIP().toString());
+    text = WiFi.localIP().toString() + "\n";
+  } else if (WiFi.getMode() & WIFI_AP) {
+    // Setup mode: the AP password is unique per board, show it here.
+    text = String("AP 192.168.4.1\nPass: ") + apPassword + "\n";
   } else {
-    oled.println("WiFi: нет связи");
+    text = "WiFi: offline\n";
   }
-  oled.print("Printer: ");
-  oled.println(printerReady ? "ready" : "off");
-  if (printerReady && printerStatusDisplay.length() > 0) {
-    oled.println(printerStatusDisplay);
+  text += String("Printer: ") + (printerReady ? "ready" : "off") + "\n";
+  // Never print the raw PJL DISPLAY string: it may contain Cyrillic,
+  // which the built-in Adafruit_GFX font cannot render.
+  if (printerReady && printerHasInEndpoint) {
+    if (pjlStatusIsReady(printerStatusCode)) text += "Status: READY\n";
+    else if (printerStatusCode < 0) text += "Status: UNKNOWN\n";
+    else text += "Status: ERROR\n";
   }
-  oled.printf("Jobs: %lu", totalJobsPrinted);
-  oled.display();
+  // The 128x32 OLED fits four lines at text size 1.
+  // AP mode already uses two lines for IP and password.
+  if (!apScreen) text += String("Jobs: ") + String(totalJobsPrinted);
+
+  if (text != shownText) {
+    shownText = text;
+    lastChangeMs = millis();
+    oled.clearDisplay();
+    oled.setCursor(0, 0);
+    oled.print(text);
+    oled.display();
+    if (!panelOn) {
+      oled.ssd1306_command(SSD1306_DISPLAYON);
+      panelOn = true;
+    }
+  } else if (panelOn && millis() - lastChangeMs >= OLED_IDLE_OFF_MS) {
+    oled.ssd1306_command(SSD1306_DISPLAYOFF);
+    panelOn = false;
+  }
 }
 #endif
 
@@ -1028,6 +1168,48 @@ bool checkPortalAuth() {
     return false;
   }
   return true;
+}
+
+// CSRF guard for state-changing POSTs: a browser sends Origin (or at least
+// Referer) with a form or fetch POST. If it names another host, the request
+// came from some other page in the LAN, not from this portal. Requests with
+// neither header (curl, scripts) are not a CSRF vector and are allowed.
+bool requestFromOwnPage() {
+  String origin = configServer.header("Origin");
+  if (!origin.length()) origin = configServer.header("Referer");
+  if (!origin.length()) return true;
+  int start = origin.indexOf("://");
+  if (start < 0) return false;
+  start += 3;
+  int end = origin.indexOf('/', start);
+  String host = end < 0 ? origin.substring(start) : origin.substring(start, end);
+  return host.equalsIgnoreCase(configServer.hostHeader());
+}
+
+bool checkPost() {
+  if (!checkPortalAuth()) return false;
+  if (!requestFromOwnPage()) {
+    configServer.send(403, "text/plain", "Forbidden");
+    return false;
+  }
+  return true;
+}
+
+// SSIDs, printer strings and PJL DISPLAY text come from outside; a quote or
+// control character in them must not break the JSON.
+String jsonEscape(const String &s) {
+  String out;
+  out.reserve(s.length() + 8);
+  for (size_t i = 0; i < s.length(); i++) {
+    const char c = s[i];
+    if (c == '"' || c == '\\') { out += '\\'; out += c; }
+    else if ((uint8_t)c < 0x20) {
+      char esc[7];
+      snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)(uint8_t)c);
+      out += esc;
+    } else out += c;
+  }
+  return out;
 }
 
 const char DASHBOARD_HTML[] PROGMEM = R"HTML(
@@ -1206,11 +1388,15 @@ let lang = localStorage.getItem('psLang') || 'ru';
 let lastModel = 'HP LaserJet P2015 Series';
 let lastIp = '-';
 
+function esc(v){
+  return String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function fillSteps(listEl, steps){
   listEl.innerHTML = '';
   steps.forEach(s=>{
     const li = document.createElement('li');
-    li.innerHTML = s.replace(/{model}/g, lastModel).replace(/{ip}/g, lastIp);
+    // Model comes from the printer's USB descriptor: escape before innerHTML.
+    li.innerHTML = s.replace(/{model}/g, () => esc(lastModel)).replace(/{ip}/g, () => esc(lastIp));
     listEl.appendChild(li);
   });
 }
@@ -1383,9 +1569,12 @@ fetch('/scan').then(r=>r.json()).then(list=>{
 </body></html>
 )HTML";
 
+// The portal password (when set) protects every page, the WiFi setup pages
+// included: otherwise anyone in the LAN could repoint the board to their own
+// network. With no password set (first setup) everything stays open.
 void handleRoot() {
+  if (!checkPortalAuth()) return;
   if (WiFi.status() == WL_CONNECTED) {
-    if (!checkPortalAuth()) return;
     configServer.send(200, "text/html", FPSTR(DASHBOARD_HTML));
   } else {
     configServer.send(200, "text/html", FPSTR(WIFI_SETUP_HTML));
@@ -1393,15 +1582,17 @@ void handleRoot() {
 }
 
 void handleWifiPage() {
+  if (!checkPortalAuth()) return;
   configServer.send(200, "text/html", FPSTR(WIFI_SETUP_HTML));
 }
 
 void handleScan() {
+  if (!checkPortalAuth()) return;
   int n = WiFi.scanNetworks();
   String json = "[";
   for (int i = 0; i < n; i++) {
     if (i > 0) json += ",";
-    json += "\"" + WiFi.SSID(i) + "\"";
+    json += "\"" + jsonEscape(WiFi.SSID(i)) + "\"";
   }
   json += "]";
   WiFi.scanDelete();
@@ -1409,6 +1600,7 @@ void handleScan() {
 }
 
 void handleSave() {
+  if (!checkPost()) return;
   String ssid = configServer.arg("ssid");
   String pass = configServer.arg("pass");
   bool enterprise = configServer.hasArg("enterprise");
@@ -1433,21 +1625,21 @@ void handleApiStatus() {
   char hexBuf[8];
   String json = "{";
   json += "\"wifiConnected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") + ",";
-  json += "\"ssid\":\"" + WiFi.SSID() + "\",";
+  json += "\"ssid\":\"" + jsonEscape(WiFi.SSID()) + "\",";
   json += "\"ip\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("-")) + "\",";
   json += "\"mac\":\"" + WiFi.macAddress() + "\",";
   json += "\"rssi\":" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0) + ",";
   json += "\"printerReady\":" + String(printerReady ? "true" : "false") + ",";
-  json += "\"manufacturer\":\"" + printerManufacturer + "\",";
-  json += "\"model\":\"" + printerModel + "\",";
-  json += "\"serial\":\"" + printerSerial + "\",";
+  json += "\"manufacturer\":\"" + jsonEscape(printerManufacturer) + "\",";
+  json += "\"model\":\"" + jsonEscape(printerModel) + "\",";
+  json += "\"serial\":\"" + jsonEscape(printerSerial) + "\",";
   json += "\"usbAddress\":" + String(printerUsbAddress) + ",";
   snprintf(hexBuf, sizeof(hexBuf), "0x%X", printerOutEndpoint);
   json += "\"bulkOut\":\"" + String(printerReady ? hexBuf : "") + "\",";
   snprintf(hexBuf, sizeof(hexBuf), "0x%X", printerInEndpoint | (printerHasInEndpoint ? 0x80 : 0));
   json += "\"bulkIn\":\"" + String(printerHasInEndpoint ? hexBuf : "") + "\",";
   json += "\"packetSize\":" + String(printerReady ? printerOutMaxPacket : 0) + ",";
-  json += "\"printerStatus\":\"" + printerStatusDisplay + "\",";
+  json += "\"printerStatus\":\"" + jsonEscape(printerStatusDisplay) + "\",";
   json += "\"printerStatusCode\":" + String(printerStatusCode) + ",";
   json += "\"printerOnline\":" + String(printerStatusOnline ? "true" : "false") + ",";
   json += "\"totalJobs\":" + String(totalJobsPrinted) + ",";
@@ -1479,14 +1671,14 @@ void handleDescriptionXml() {
 }
 
 void handleSetPortalPassword() {
-  if (!checkPortalAuth()) return;
+  if (!checkPost()) return;
   String newPass = configServer.arg("newpass");
   savePortalPassword(newPass);
   configServer.send(200, "text/plain", "OK");
 }
 
 void handleResetWifi() {
-  if (!checkPortalAuth()) return;
+  if (!checkPost()) return;
   Serial.println("[RESET] Сброс WiFi-настроек через веб-портал, перезагрузка!");
   clearWifiCredentials();
   configServer.send(200, "text/plain", "OK");
@@ -1495,6 +1687,10 @@ void handleResetWifi() {
 }
 
 void webPortalBegin() {
+  // Called on every (re)connect; routes and the listener are set up once.
+  static bool begun = false;
+  if (begun) return;
+  begun = true;
   configServer.on("/", HTTP_GET, handleRoot);
   configServer.on("/wifi", HTTP_GET, handleWifiPage);
   configServer.on("/save", HTTP_POST, handleSave);
@@ -1503,31 +1699,103 @@ void webPortalBegin() {
   configServer.on("/description.xml", HTTP_GET, handleDescriptionXml);
   configServer.on("/portal-password", HTTP_POST, handleSetPortalPassword);
   configServer.on("/reset-wifi", HTTP_POST, handleResetWifi);
+  // Needed by requestFromOwnPage(); WebServer keeps only collected headers.
+  static const char *headerKeys[] = {"Origin", "Referer"};
+  configServer.collectHeaders(headerKeys, 2);
   configServer.begin();
   Serial.println("[Portal] Веб-портал запущен (работает постоянно).");
+}
+
+// Unique per board, so a neighbour cannot join the setup AP with a password
+// printed in every copy of this sketch: last 8 hex digits of the factory MAC.
+void makeApPassword() {
+  const uint64_t mac = ESP.getEfuseMac();
+  char buf[9];
+  snprintf(buf, sizeof(buf), "%08lX", (unsigned long)((mac >> 16) & 0xFFFFFFFFUL));
+  apPassword = buf;
 }
 
 void servePrintClients();
 void serveLprClients();
 
+// Everything bound to the home network: started after the first connection
+// and again after every reconnect (mDNS and SSDP belong to the old link).
+void startNetworkServices() {
+  MDNS.end();
+  if (MDNS.begin(MDNS_HOST)) {
+    MDNS.addService("http", "tcp", 80);
+    mobileIpp.advertise(MDNS_HOST);
+    Serial.printf("[mDNS] Доступно как %s.local\n", MDNS_HOST);
+  }
+  webPortalBegin();
+  ssdpBegin();
+  rawServer.begin();   // no-op when already listening
+  lprServer.begin();
+  mobileIpp.begin();
+}
+
+// Setup access point. Returns when the saved network is reachable again:
+// it runs AP+STA and retries the saved network in the background, so a
+// router reboot no longer leaves the board in AP mode until power-off.
 void startConfigPortal() {
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP("CH375-PrintServer-Setup", "12345678");
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_SSID, apPassword.c_str());
+  WiFi.setSleep(false);
   rawServer.begin();
   lprServer.begin();
   mobileIpp.begin();
   MDNS.end();
-  if (MDNS.begin("ESP32-C6-PrintServer")) mobileIpp.advertise("ESP32-C6-PrintServer");
-  Serial.println("[AP] Точка доступа поднята: 192.168.4.1");
+  if (MDNS.begin(MDNS_HOST)) {
+    MDNS.addService("http", "tcp", 80);
+    mobileIpp.advertise(MDNS_HOST);
+  }
+  Serial.printf("[AP] Точка доступа \"%s\", пароль %s, адрес 192.168.4.1\n", AP_SSID, apPassword.c_str());
   currentLedState = LED_STATE_AP_CONFIG;
   webPortalBegin();
+
+  unsigned long lastAttemptMs = millis(); // connectWiFi() has just failed
+  bool attempting = false;
   while (true) {
     configServer.handleClient();
     checkResetButton(); // также обновляет LED каждую итерацию
     checkPrinterConnection();
+    pollPrinterStatus();
     mobileIpp.poll();
     servePrintClients();
     serveLprClients();
+#ifdef ENABLE_OLED_DISPLAY
+    oledUpdate();
+#endif
+
+    if (savedSsid.length()) {
+      const bool busy = jobInProgress || mobileIpp.busy();
+      if (!attempting) {
+        // Joining the router switches the AP to the router's channel and
+        // drops AP clients for a moment: never during a print job.
+        if (!busy && millis() - lastAttemptMs > STA_RETRY_INTERVAL_MS) {
+          Serial.printf("[WiFi] Пробую снова подключиться к \"%s\"...\n", savedSsid.c_str());
+          beginStaConnection();
+          attempting = true;
+          lastAttemptMs = millis();
+        }
+      } else if (WiFi.status() == WL_CONNECTED) {
+        // A job that started on the AP during the attempt finishes there first.
+        if (!busy) {
+          Serial.printf("[WiFi] Сеть снова доступна, IP: %s. Выключаю точку доступа.\n",
+                        WiFi.localIP().toString().c_str());
+          mobileIpp.abort();           // closes idle IPP sockets of AP clients
+          WiFi.softAPdisconnect(true); // back to plain STA mode
+          WiFi.setSleep(false);
+          recomputeIdleLedState();
+          return;
+        }
+      } else if (millis() - lastAttemptMs > STA_RETRY_WINDOW_MS) {
+        // Stop the background STA retries so the AP channel stays stable.
+        WiFi.disconnect(false);
+        attempting = false;
+        lastAttemptMs = millis();
+      }
+    }
     delay(2);
   }
 }
@@ -1539,8 +1807,10 @@ void handleRawClient(WiFiClient &client) {
   jobInProgress = true;
   currentLedState = LED_STATE_PRINTING;
   unsigned long jobStartMs = millis();
+  unsigned long lastDataMs = jobStartMs;
   size_t jobBytes = 0;
   uint8_t buf[512];
+  usbProfileReset();
 
   while (true) {
     int avail = client.available();
@@ -1553,10 +1823,15 @@ void handleRawClient(WiFiClient &client) {
         Serial.println("[RAW] Ошибка отправки на принтер — прерываем задание.");
         break;
       }
+      lastDataMs = millis();
       updateLed();
       continue;
     }
     if (!client.connected()) break;
+    if (millis() - lastDataMs > JOB_IDLE_TIMEOUT_MS) {
+      Serial.println("[RAW] Клиент молчит 60 с — закрываю соединение.");
+      break;
+    }
     updateLed();
     delay(1);
   }
@@ -1574,6 +1849,7 @@ void handleRawClient(WiFiClient &client) {
   float kbPerSec = elapsedMs > 0 ? (jobBytes / 1024.0f) / (elapsedMs / 1000.0f) : 0;
   Serial.printf("[RAW] Клиент отключился. Job: %u байт.\n", (unsigned)jobBytes);
   Serial.printf("[RAW] Время передачи: %lu мс (%.1f КБ/с).\n", elapsedMs, kbPerSec);
+  usbProfilePrint();
 
   if (jobBytes > 0) { totalJobsPrinted++; totalBytesPrinted += jobBytes; }
   jobInProgress = false;
@@ -1639,15 +1915,24 @@ void handleLprClient(WiFiClient &client) {
   lprSendAck(client);
 
   size_t totalJobBytes = 0;
+  // Any wait below gives up after JOB_IDLE_TIMEOUT_MS without data, so a
+  // silent client cannot block loop() forever.
+  unsigned long lastDataMs = millis();
+  usbProfileReset();
 
   while (client.connected() || client.available()) {
     updateLed();
     if (!client.available()) {
       if (!client.connected()) break;
+      if (millis() - lastDataMs > JOB_IDLE_TIMEOUT_MS) {
+        Serial.println("[LPR] Клиент молчит 60 с — закрываю соединение.");
+        break;
+      }
       delay(1);
       continue;
     }
     int sub = client.read();
+    lastDataMs = millis();
     if (sub == 0x01) {
       Serial.println("[LPR] Клиент запросил abort.");
       break;
@@ -1668,6 +1953,7 @@ void handleLprClient(WiFiClient &client) {
       while (remaining > 0) {
         if (!client.available()) {
           if (!client.connected()) break;
+          if (millis() - lastDataMs > JOB_IDLE_TIMEOUT_MS) break;
           delay(1);
           continue;
         }
@@ -1675,6 +1961,7 @@ void handleLprClient(WiFiClient &client) {
         int n = client.read(buf, toRead);
         if (n <= 0) break;
         remaining -= n;
+        lastDataMs = millis();
       }
       unsigned long tstart = millis();
       while (millis() - tstart < 500) {
@@ -1701,6 +1988,10 @@ void handleLprClient(WiFiClient &client) {
         if (!client.available()) {
           if (!client.connected()) break;
           if (!streaming && remaining <= 0) break;
+          if (millis() - lastDataMs > JOB_IDLE_TIMEOUT_MS) {
+            Serial.println("[LPR] Данные не приходят 60 с — прерываю приём.");
+            break;
+          }
           delay(1);
           continue;
         }
@@ -1710,6 +2001,7 @@ void handleLprClient(WiFiClient &client) {
         if (n <= 0) break;
         received += n;
         totalJobBytes += n;
+        lastDataMs = millis();
         if (!streaming) remaining -= n;
         if (!sendToPrinter(buf, n)) {
           Serial.println("[LPR] Ошибка отправки на принтер — прерываем задание.");
@@ -1736,6 +2028,7 @@ void handleLprClient(WiFiClient &client) {
   jobInProgress = false;
   recomputeIdleLedState();
   Serial.printf("[LPR] Job завершён. Байт задания печати: %u\n", (unsigned)totalJobBytes);
+  usbProfilePrint();
   Serial.println("[LPR] Соединение закрыто.");
 
   if (totalJobBytes > 0) { totalJobsPrinted++; totalBytesPrinted += totalJobBytes; }
@@ -1758,8 +2051,8 @@ bool mobileFlush() {
 }
 void mobileActivity(bool active) {
   jobInProgress = active;
-  if (active) currentLedState = LED_STATE_PRINTING;
-  else recomputeIdleLedState();
+  if (active) { usbProfileReset(); currentLedState = LED_STATE_PRINTING; }
+  else { usbProfilePrint(); recomputeIdleLedState(); }
 }
 
 // ==================== SETUP / LOOP ====================
@@ -1771,6 +2064,13 @@ void setup() {
 
   pinMode(RESET_BUTTON_PIN, INPUT_PULLUP);
   pinMode(CH375_INT_PIN, INPUT_PULLUP);
+
+#if CH375_FAST_BUS
+  ch375FastBusInit();
+  Serial.println("[USB] Экспериментальная быстрая шина CH375 (CH375_FAST_BUS=1).");
+#endif
+  makeApPassword();
+  Serial.printf("[AP] Пароль точки доступа настройки \"%s\": %s\n", AP_SSID, apPassword.c_str());
 
   pixel.begin();
   pixel.setBrightness(60);
@@ -1784,7 +2084,8 @@ void setup() {
   digitalWrite(CH375_WR_PIN, HIGH);
   ch375BusSetInput();
 
-  ch375ResetChip();
+  // RST of the CH375 module is an output, not an input: the chip resets
+  // itself on power-up, so there is nothing to drive here.
   delay(100);
 
 #ifdef ENABLE_OLED_DISPLAY
@@ -1796,8 +2097,7 @@ void setup() {
     uint8_t testByte = 0x5A;
     ch375SendCommand(CH375_CMD_CHECK_EXIST);
     ch375SendData(testByte);
-    uint8_t resp = 0;
-    ch375Receive(resp, 500);
+    uint8_t resp = ch375Receive();
     if (resp == (uint8_t)(~testByte)) {
       Serial.printf("[USB] CH375 версия чипа: 0x%02X. Связь в порядке.\n", ch375GetChipVersion());
     } else {
@@ -1808,21 +2108,10 @@ void setup() {
   }
 
   loadWifiCredentials();
-  bool connected = connectWiFi();
-  if (!connected) startConfigPortal(); // не вернётся, кроме как через reboot
-
-  if (MDNS.begin("ESP32-C6-PrintServer")) {
-    MDNS.addService("http", "tcp", 80);
-    mobileIpp.advertise("ESP32-C6-PrintServer");
-    Serial.println("[mDNS] Доступно как ESP32-C6-PrintServer.local");
-  }
-
-  webPortalBegin();
-  ssdpBegin();
-
-  rawServer.begin();
-  lprServer.begin();
-  mobileIpp.begin();
+  // Without a saved or reachable network the setup AP runs; it returns once
+  // the saved network is reachable again.
+  if (!connectWiFi()) startConfigPortal();
+  startNetworkServices();
   Serial.printf("[TCP] RAW print server слушает порт %u\n", RAW_PORT);
   Serial.printf("[TCP] LPR/LPD print server слушает порт %u\n", LPR_PORT);
 }
@@ -1833,11 +2122,7 @@ void loop() {
     mobileIpp.abort();
     Serial.println("[WiFi] Соединение потеряно, переподключаемся...");
     if (!connectWiFi()) startConfigPortal();
-    MDNS.end();
-    if (MDNS.begin("ESP32-C6-PrintServer")) {
-      MDNS.addService("http", "tcp", 80);
-      mobileIpp.advertise("ESP32-C6-PrintServer");
-    }
+    startNetworkServices();
   }
   checkPrinterConnection();
   pollPrinterStatus();
@@ -1849,5 +2134,6 @@ void loop() {
 #ifdef ENABLE_OLED_DISPLAY
   oledUpdate();
 #endif
-  delay(2);
+  // While an IPP document streams in, loop() must not idle between passes.
+  if (!mobileIpp.busy()) delay(2);
 }
