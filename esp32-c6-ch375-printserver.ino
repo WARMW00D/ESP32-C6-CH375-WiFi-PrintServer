@@ -1,5 +1,5 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (V0.1.8) — WiFi принт-сервер:
+//  esp32-c6-ch375-printserver.ino  (V0.1.12) — WiFi принт-сервер:
 //  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
 //  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
 //  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
@@ -166,8 +166,9 @@ bool oledAvailable = false;
 #define CH375_USB_STRING_DESCRIPTOR        0x03
 #define CH375_USB_INTERFACE_DESCRIPTOR     0x04
 
-#define USB_PID_OUT 0x01
-#define USB_PID_IN  0x09
+#define USB_PID_OUT   0x01
+#define USB_PID_IN    0x09
+#define USB_PID_SETUP 0x0D
 
 #pragma pack(push, 1)
 struct USBDeviceDescriptor {
@@ -226,6 +227,7 @@ struct USBConfigurationDescriptorFull {
 
 bool ch375ToggleSend = false;    // toggle DATA0/DATA1 для host OUT эндпоинта
 bool ch375ToggleReceive = false; // toggle DATA0/DATA1 для host IN эндпоинта
+uint16_t ch375UsbLangId = 0x0409; // язык строковых дескрипторов; согласуется с устройством при enumeration
 
 enum Ch375BusDir { CH375_BUS_UNSET, CH375_BUS_OUTPUT, CH375_BUS_INPUT };
 Ch375BusDir ch375BusCurrentDir = CH375_BUS_UNSET;
@@ -387,22 +389,89 @@ uint8_t ch375RdUsbDataInto(uint8_t *buf, uint8_t maxLen) {
   return len > maxLen ? maxLen : len;
 }
 
-// ЭКСПЕРИМЕНТАЛЬНО: чтение строкового дескриптора (Manufacturer/Product/
-// SerialNumber). В отличие от device/configuration дескрипторов, для
-// строки нужен ещё индекс — команда GET_DESCR исторически проверена
-// только с одним байтом данных (тип), поведение со вторым байтом (индекс)
-// не подтверждено документацией. Обёрнуто так, чтобы неудача просто
-// давала пустую строку, не трогая остальную работу принтера.
+// Определена ниже (секция передач), а нужна уже здесь — для ручного
+// control transfer при чтении строковых дескрипторов.
+bool ch375IssueToken(uint8_t targetEndpoint, uint8_t pid, uint32_t waitMs);
+
+// ---- Ручной control transfer для чтения строковых дескрипторов ----
+// GET_DESCR у CH375 понимает только типы 1 (устройство) и 2 (конфигурация),
+// поэтому строки запрашиваем так же, как это делает полноценный USB
+// host-стек на ESP32-S3: ручным SETUP-токеном. Последовательность стадий и
+// toggle — из официального примера WCH для принтеров: SETUP всегда DATA0,
+// первая порция IN — DATA1, дальше чередование, status stage — zero-length
+// OUT с DATA1. Любая неудача даёт пустую строку, не трогая остальную
+// инициализацию принтера.
+
+// Читает строковый дескриптор index на языке langId в сырой буфер.
+// Возвращает длину данных или 0 (нет строки, STALL, таймаут) — это
+// штатная ситуация, а не ошибка инициализации.
+uint8_t ch375ReadStringDescriptorRaw(uint8_t index, uint16_t langId, uint8_t *raw, uint8_t maxLen) {
+  // bmRequestType=0x80 (device->host, standard), bRequest=0x06
+  // (GET_DESCRIPTOR), wValue=(0x03<<8)|index, wIndex=langId,
+  // wLength=64 (максимум, что влезает в буфер EP0 CH375).
+  const uint8_t setup[8] = {
+    0x80, 0x06, 0x03, index,
+    (uint8_t)(langId & 0xFF), (uint8_t)(langId >> 8), 64, 0
+  };
+
+  for (uint8_t attempt = 0; attempt < 2; attempt++) {
+    // SETUP stage: пакет setup кладём в буфер EP0 (через WR_USB_DATA7, как
+    // в примере WCH) и шлём SETUP-токен.
+    ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7, false); // DATA0
+    ch375WrUsbData(setup, sizeof(setup));
+    if (!ch375IssueToken(0, USB_PID_SETUP, 1000)) continue; // busy — retry
+
+    // Data stage: IN. Первый пакет после SETUP идёт с DATA1, дальше toggle
+    // чередуется. Короткий пакет (< полного MPS0=64, как у всех HP) —
+    // конец дескриптора.
+    uint8_t len = 0;
+    bool data1 = true;
+    bool inOk = true;
+    for (uint8_t pkt = 0; pkt < 4 && len < maxLen; pkt++) {
+      ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP6, data1);
+      if (!ch375IssueToken(0, USB_PID_IN, 1000)) { inOk = false; break; }
+      const uint8_t got = ch375RdUsbDataInto(raw + len, maxLen - len);
+      len += got;
+      data1 = !data1;
+      if (got < 64) break;
+    }
+
+    // Status stage: zero-length OUT с DATA1. Результат не проверяем — данные
+    // уже получены, а у части устройств статус-стадия отвечает NAK.
+    ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7, true); // DATA1
+    ch375WrUsbData(nullptr, 0);
+    ch375IssueToken(0, USB_PID_OUT, 500);
+
+    if (inOk && len >= 4 && raw[1] == CH375_USB_STRING_DESCRIPTOR) return len;
+    return 0;
+  }
+  return 0;
+}
+
+// String descriptor 0 — массив LANGID, которые устройство реально
+// поддерживает. Локализованные прошивки (напр. русская CP2025) могут не
+// иметь en-US: запрос строки с неподдерживаемым langId устройство вправе
+// ответить STALL, поэтому язык согласуем через дескриптор 0, а не фиксируем.
+uint16_t ch375GetUsbLangId() {
+  uint8_t raw[16];
+  const uint8_t len = ch375ReadStringDescriptorRaw(0, 0, raw, sizeof(raw));
+  if (len >= 4) {
+    for (uint8_t i = 2; i + 1 < len; i += 2) {
+      const uint16_t id = raw[i] | (raw[i + 1] << 8);
+      if (id == 0x0409) return 0x0409; // en-US предпочитаем, если есть
+    }
+    return raw[2] | (raw[3] << 8); // иначе первый поддерживаемый
+  }
+  return 0x0409; // не прочитался — разумный дефолт
+}
+
+// Чтение строкового дескриптора (Manufacturer/Product/SerialNumber) на
+// языке ch375UsbLangId, согласованном при инициализации принтера.
 bool ch375GetStringDescriptor(uint8_t index, char *out, size_t outSize) {
   out[0] = 0;
   if (index == 0) return false;
-  ch375SendCommand(CH375_CMD_GET_DESCR);
-  ch375SendData(CH375_USB_STRING_DESCRIPTOR);
-  ch375SendData(index);
-  uint8_t status;
-  if (!ch375WaitInterrupt(status, 1000) || status != CH375_USB_INT_SUCCESS) return false;
-  uint8_t raw[64];
-  uint8_t len = ch375RdUsbDataInto(raw, sizeof(raw));
+  uint8_t raw[128];
+  const uint8_t len = ch375ReadStringDescriptorRaw(index, ch375UsbLangId, raw, sizeof(raw));
   if (len < 4 || raw[1] != CH375_USB_STRING_DESCRIPTOR) return false;
   // Стандартный формат: raw[0]=bLength, raw[1]=bDescriptorType, дальше
   // символы в UTF-16LE. Берём только код-пойнты до 127 (латиница/цифры —
@@ -559,6 +628,7 @@ int printerStatusCode = -1;
 String printerStatusDisplay = "";
 bool printerStatusOnline = false;
 unsigned long lastPjlPollMs = 0;
+int pjlModelProbesLeft = 0; // сколько попыток @PJL INFO ID осталось (имя модели, если нет USB Product string)
 
 String printerManufacturer, printerModel, printerSerial;
 uint8_t printerUsbAddress = 0;
@@ -681,6 +751,10 @@ bool initPrinter(bool verbose = true) {
   }
   printerUsbAddress = 1;
 
+  // Язык строк согласуем с устройством: локализованные прошивки (русская
+  // CP2025 и т.п.) могут не иметь en-US и ответить STALL на 0x0409.
+  ch375UsbLangId = ch375GetUsbLangId();
+
   char strBuf[64];
   if (ch375GetStringDescriptor(devDesc.iManufacturer, strBuf, sizeof(strBuf))) printerManufacturer = strBuf;
   else printerManufacturer = (devDesc.idVendor == 0x03F0) ? "Hewlett-Packard" : "";
@@ -688,6 +762,8 @@ bool initPrinter(bool verbose = true) {
   else printerModel = (devDesc.idVendor == 0x03F0 && devDesc.idProduct == 0x3817) ? "HP LaserJet P2015 Series" : "";
   if (ch375GetStringDescriptor(devDesc.iSerialNumber, strBuf, sizeof(strBuf))) printerSerial = strBuf;
   else printerSerial = "";
+  Serial.printf("[USB] Строки устройства: LANGID=%04X MFG=\"%s\" PRD=\"%s\" SN=\"%s\"\n",
+                ch375UsbLangId, printerManufacturer.c_str(), printerModel.c_str(), printerSerial.c_str());
 
   USBConfigurationDescriptorFull cfgDesc;
   if (!ch375GetFullConfigurationDescriptor(&cfgDesc)) {
@@ -756,6 +832,7 @@ void checkPrinterConnection() {
     if (printerReady) {
       Serial.println("[USB] Принтер готов.");
       enumFailStreak = 0;
+      pjlModelProbesLeft = 3; // @PJL INFO ID, если USB Product string пуст
     } else {
       enumFailStreak++;
     }
@@ -886,6 +963,48 @@ bool printerCanAcceptJob() {
 
 // ==================== PJL: ОПРОС СТАТУСА ПРИНТЕРА ====================
 
+// Часть принтеров (напр. HP CP2025) не имеет USB Product string
+// (iProduct=0) — модель через дескрипторы узнать невозможно вообще, даже
+// полноценному host-стеку на ESP32-S3. Но PJL-приборы отвечают на
+// @PJL INFO ID строкой вида "HP Color LaserJet CP2025" — используем её
+// как фолбэк имени модели. true — модель получена.
+bool queryPrinterModelViaPjl() {
+  if (!printerReady || !printerHasInEndpoint || printerModel.length() > 0) return false;
+
+  const char query[] = "\x1B%-12345X@PJL INFO ID\r\n\x1B%-12345X";
+  if (!sendToPrinter((const uint8_t *)query, sizeof(query) - 1)) return false;
+
+  // CP2025 (и ряд других HP) отвечает на INFO ID медленно, секунды — окно
+  // чтения даём большое, иначе ответ останется в буфере принтера и позже
+  // будет прочитан опросом STATUS как «чужой» пакет.
+  String response;
+  unsigned long start = millis();
+  uint8_t buf[64];
+  while (millis() - start < 6000) {
+    uint8_t got = 0;
+    if (!ch375DoBulkInTransfer(printerInEndpoint, buf, sizeof(buf), &got, 1000)) break;
+    if (got == 0) break;
+    for (uint8_t i = 0; i < got; i++) response += (char)buf[i];
+    if (response.indexOf('\f') >= 0) break; // конец PJL-ответа
+  }
+
+  // Ответ выглядит как "@PJL INFO ID\r\n\"HP Color LaserJet CP2025\"\r\n\f"
+  // — берём содержимое первых кавычек.
+  int q1 = response.indexOf('"');
+  if (q1 < 0) return false;
+  int q2 = response.indexOf('"', q1 + 1);
+  if (q2 <= q1) return false;
+  String clean;
+  for (int i = q1 + 1; i < q2; i++) {
+    const char c = response[i];
+    clean += (c >= 32 && c < 127) ? c : '?';
+  }
+  clean.trim();
+  if (clean.length() == 0) return false;
+  printerModel = clean;
+  return true;
+}
+
 int lastLoggedPjlCode = -999;
 String lastLoggedPjlDisplay = "\x01"; // заведомо непохоже на реальный DISPLAY
 
@@ -895,6 +1014,16 @@ void pollPrinterStatus() {
   // the bus; 10 s is enough for the dashboard and the LED.
   if (millis() - lastPjlPollMs < 10000) return;
   lastPjlPollMs = millis();
+
+  // Модель по @PJL INFO ID — только если USB Product string нет (напр. у
+  // HP CP2025) и остались попытки; занимает этот 10-секундный слот опроса.
+  if (printerModel.length() == 0 && pjlModelProbesLeft > 0) {
+    pjlModelProbesLeft--;
+    if (queryPrinterModelViaPjl()) {
+      Serial.printf("[PJL] Модель по @PJL INFO ID: \"%s\"\n", printerModel.c_str());
+    }
+    return;
+  }
 
   const char query[] = "\x1B%-12345X@PJL INFO STATUS\n\x1B%-12345X";
   if (!sendToPrinter((const uint8_t *)query, sizeof(query) - 1)) return;
@@ -925,7 +1054,12 @@ void pollPrinterStatus() {
   }
 
   int codeIdx = response.indexOf("CODE=");
-  if (codeIdx >= 0) printerStatusCode = response.substring(codeIdx + 5).toInt();
+  if (codeIdx < 0) {
+    // Не STATUS-ответ — остаток чужого запроса (например, хвост @PJL INFO
+    // ID). Молча пропускаем: статус не меняем и проблему не рисуем.
+    return;
+  }
+  printerStatusCode = response.substring(codeIdx + 5).toInt();
   int dispIdx = response.indexOf("DISPLAY=\"");
   if (dispIdx >= 0) {
     int endQuote = response.indexOf('"', dispIdx + 9);
@@ -1266,6 +1400,7 @@ button.wide{margin-top:10px;width:100%;padding:10px;background:#3b82f6;color:#ff
     <div class="row"><span id="l_status">Status</span><span id="v_pStatus">-</span></div>
     <div class="row"><span id="l_manufacturer">Manufacturer</span><span id="v_manufacturer">-</span></div>
     <div class="row"><span id="l_model">Model</span><span id="v_model">-</span></div>
+    <div class="row"><span id="l_serial">Serial number</span><span id="v_serial">-</span></div>
     <div class="pjl" id="v_pjlRaw"></div>
   </div>
   <div class="card">
@@ -1444,6 +1579,7 @@ function refresh(){
       ? '<span class="pill ok">'+d.ready+'</span>' : '<span class="pill bad">'+d.notready+'</span>';
     document.getElementById('v_manufacturer').textContent = j.manufacturer || '-';
     document.getElementById('v_model').textContent = j.model || '-';
+    document.getElementById('v_serial').textContent = j.serial || '-';
     document.getElementById('v_pjlRaw').textContent = j.printerReady
       ? '@PJL INFO STATUS\nCODE=' + j.printerStatusCode + '\nDISPLAY="' + j.printerStatus + '"\nONLINE=' + (j.printerOnline ? 'TRUE' : 'FALSE')
       : '';

@@ -1,3 +1,26 @@
+# V0.1.12
+
+Fixes:
+- @PJL INFO ID probe: longer answer window (6 s total, 1 s per USB read) — HP CP2025 answers INFO ID slowly, and a too-eager read left the reply in the printer buffer, where the next STATUS poll picked it up.
+- STATUS polling now silently skips a non-STATUS reply (a leftover from another PJL query) instead of flashing a phantom "problem" state for one cycle. Same fix in the ESP32-S3 sketch.
+
+# V0.1.11
+
+Fixes:
+- Printers without a USB Product string (e.g. HP CP2025, iProduct=0) now get their model name from @PJL INFO ID (up to 3 attempts after enumeration, only while the model field is empty).
+- Dashboard: the printer card now shows the serial number row (the /api/status field existed, the row did not).
+
+# V0.1.10
+
+Fixes:
+- String descriptor reads now negotiate the language ID with the device (string descriptor 0 first, en-US preferred, otherwise the first supported LANGID) before requesting Manufacturer/Product/Serial. Localized firmwares (e.g. Russian HP CP2025, PJL DISPLAY="ГОТОВ") may not offer en-US and legitimately STALL a request with an unsupported LANGID — this made V0.1.9 fall back to the VID/PID table on hardware.
+- One-line [USB] log after enumeration: LANGID and the three device strings, so string-read problems are visible in the Serial log instead of showing up as an empty model in the portal.
+
+# V0.1.9
+
+Fixes:
+- Printer identification now works for any USB printer, not just the HP P2015: Manufacturer/Product/SerialNumber string descriptors are read via a manual control transfer (SETUP token, IN data stage, zero-length status OUT) — the same GET_DESCRIPTOR(STRING) request a full USB host stack issues. The CH375 GET_DESCR command only supports device (1) and configuration (2) descriptors, so the old code fell back to a hardcoded VID/PID table that knew only the HP P2015, and other printers (e.g. HP CP2025, which prints fine) showed up unidentified in the portal.
+
 # V0.1.8
 
 Fixes:
