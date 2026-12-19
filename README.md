@@ -1,8 +1,10 @@
 # ESP32-C6-CH375-PrintServer
 
+> **Quiet diagnostics:** USB GET_PORT_STATUS instead of background PJL. Manual PJL available in AirPrint/IPP settings. [Test instructions](AIRPRINT_TEST.md).
+
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
-## Status — V0.2.0 (test)
+## Status — V0.2.1 (test)
 
 Experimental AirPrint port from S3: URF RGB/mono, Bonjour, PCL 5 Color and CP2025 profile settings. S3 1.3.0 passed physical CP2025 tests; C6 hardware and firmware compilation pending. [PC testing instructions](AIRPRINT_TEST.md).
 
@@ -73,10 +75,7 @@ The portal password does not protect port 631.
   on port 515, both running simultaneously. LPR handles the well-known
   Windows LPR client quirk of reporting a bogus, oversized job length by
   falling back to streaming mode instead of trusting the declared size.
-- **Live PJL status monitoring** — polls `@PJL INFO STATUS` between jobs
-  for PJL-capable (HP-style PCL) printers over a second, bulk-IN USB
-  endpoint, and surfaces paper-out / offline / error conditions on the
-  dashboard and the status LED.
+- **USB status monitoring / manual PJL** — polls USB class status without sending print data. PJL is manual only.
 - **Web dashboard** — a small dark-themed control panel served by the
   board itself: printer state (with manufacturer/model read from the
   device's own USB string descriptors where available), USB connection
