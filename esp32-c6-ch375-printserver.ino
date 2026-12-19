@@ -1,5 +1,5 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (V0.2.1) — WiFi принт-сервер:
+//  esp32-c6-ch375-printserver.ino  (V0.2.2) — WiFi принт-сервер:
 //  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
 //  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
 //  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
@@ -80,7 +80,7 @@ mobileprint::Server mobileIpp(mobileWrite, mobileReady, mobileFlush, mobileActiv
 // Off by default: enable it only after checking the [USB] profile line printed
 // after each job, and keep it off if transfers become unreliable.
 #ifndef CH375_FAST_BUS
-#define CH375_FAST_BUS 0
+#define CH375_FAST_BUS 1
 #endif
 #if CH375_FAST_BUS
 #include "soc/gpio_reg.h"
@@ -516,15 +516,23 @@ bool ch375IssueToken(uint8_t targetEndpoint, uint8_t pid, uint32_t waitMs = 2000
 // Where the time of a print job goes: writing bytes into the CH375 over the
 // parallel bus versus waiting for the USB transaction (printer NAKs included).
 // Printed after every job, so bus tweaks can be judged by numbers.
-struct UsbProfile { uint32_t packets, busUs, waitUs; } usbProfile = {0, 0, 0};
+struct UsbProfile {
+  uint64_t packets, bytes, busUs, waitUs;
+  uint32_t started, lastReport;
+} usbProfile = {};
 
-void usbProfileReset() { usbProfile = {0, 0, 0}; }
+void usbProfileReset() {
+  usbProfile = {};
+  usbProfile.started = usbProfile.lastReport = millis();
+}
 void usbProfilePrint() {
   if (!usbProfile.packets) return;
-  Serial.printf("[USB] Профиль: %lu пакетов; запись в CH375 %lu мс (%lu мкс/пакет), ожидание USB %lu мс (%lu мкс/пакет)\n",
-                (unsigned long)usbProfile.packets,
-                (unsigned long)(usbProfile.busUs / 1000), (unsigned long)(usbProfile.busUs / usbProfile.packets),
-                (unsigned long)(usbProfile.waitUs / 1000), (unsigned long)(usbProfile.waitUs / usbProfile.packets));
+  const uint32_t elapsed = millis() - usbProfile.started;
+  Serial.printf("[USB] Профиль: %llu пакетов; %llu байт; запись в CH375 %llu мс (%llu мкс/пакет), ожидание USB %llu мс (%llu мкс/пакет); %lu мс всего\n",
+                (unsigned long long)usbProfile.packets, (unsigned long long)usbProfile.bytes,
+                (unsigned long long)(usbProfile.busUs / 1000), (unsigned long long)(usbProfile.busUs / usbProfile.packets),
+                (unsigned long long)(usbProfile.waitUs / 1000), (unsigned long long)(usbProfile.waitUs / usbProfile.packets),
+                (unsigned long)elapsed);
 }
 
 bool ch375DoBulkOutTransfer(uint8_t targetEndpoint, const uint8_t *buf, uint8_t len) {
@@ -537,7 +545,14 @@ bool ch375DoBulkOutTransfer(uint8_t targetEndpoint, const uint8_t *buf, uint8_t 
   usbProfile.packets++;
   usbProfile.busUs += t1 - t0;
   usbProfile.waitUs += micros() - t1;
-  if (ok) ch375ToggleSend = !ch375ToggleSend;
+  if (ok) {
+    ch375ToggleSend = !ch375ToggleSend;
+    usbProfile.bytes += len;
+  }
+  if (mobileIpp.busy() && uint32_t(millis() - usbProfile.lastReport) >= 5000) {
+    usbProfile.lastReport = millis();
+    usbProfilePrint();
+  }
   return ok;
 }
 
