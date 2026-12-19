@@ -1,0 +1,29 @@
+# AirPrint — test / Проверка с ПК
+
+No BLE. No native PDF interpreter in ESP32. Apple iOS/macOS compatibility is not certified or tested yet. S3 1.3.0 was verified by WARMW00D on a physical USB HP Color LaserJet CP2025: Bonjour discovery, monochrome and RGB URF at 600 dpi, fixed HTTP length and chunked transfer. S3 1.3.1 contains small status/mDNS fixes; C6 0.2.0 is a first port, not tested on hardware.
+
+Open the dashboard → AirPrint / IPP settings (`/airprint`). For CP2025 choose HP CP2025 RGB if auto does not recognize it. Select Duplex Off unless hardware actually supports automatic duplex.
+
+Windows PowerShell, from the sketch folder; replace IP with actual device IP:
+
+```powershell
+python tools/airprint_smoke.py 192.168.246.37
+python tools/airprint_smoke.py 192.168.246.37 --print --dpi 600
+python tools/airprint_smoke.py 192.168.246.37 --print --color --dpi 600 --chunked
+python -m pip install zeroconf
+python tools/airprint_smoke.py --discover
+```
+
+Actual multipage PDF (rendered ON THE PC into URF; A4 portrait fit inside 6.35 mm printable margins; no firmware PDF parser):
+
+```powershell
+python -m pip install pymupdf
+python tools/airprint_pdf.py 192.168.246.37 "D:\Documents\test.pdf" --color --dpi 300
+python tools/airprint_pdf.py 192.168.246.37 "D:\Documents\test.pdf" --color --dpi 600
+```
+
+Omit --color for mono. Defaults to chunked HTTP; add --content-length for fixed length. Offline conversion without printing: `python tools/airprint_pdf.py - document.pdf --color --output test.urf`. URF is generated in a temporary file before submitting, one rendered PDF page at a time; current firmware body limit is 128 MiB compressed. USB completion does not confirm physical paper delivery.
+
+C6: Arduino ESP32 core 3.3.10/3.3.12 as applicable, ESP32C6 Dev Module, 4 MB flash, No OTA (2 MB APP). Check build size and free heap on dashboard, test RAW/LPR, Android PWG, mono/color URF at 300 and 600 dpi. S3: previous board options and USB host compatible Arduino core. No verified firmware binary for either new version.
+
+Scope: A4 portrait, 300/600 dpi, W8/SRGB24, one copy, one job, supported printer duplex only. Gzip and PDF/JPEG direct input not implemented; no Apple certification. Use trusted LAN.
