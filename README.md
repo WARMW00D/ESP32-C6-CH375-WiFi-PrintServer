@@ -2,19 +2,17 @@
 
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
-## Project status — V0.1.8
+## Status — V0.2.0 (test)
 
-Feature development is complete. This project is now in **bug-fix maintenance only**. Report bugs through GitHub Issues; the repository remains writable for fixes.
-
-V0.1.8 is a reliability and speed update: IPP raster is sent PCL-compressed (PackBits) with white rows skipped, the setup access point gets a per-board password and returns to the home network by itself, and the portal password now also protects the WiFi settings. See CHANGELOG.md. V0.1.7 already contained 600 dpi by default, optional 300 dpi and HP P2015d automatic duplex. Host tests pass; V0.1.8 still needs hardware validation on the C6.
+Experimental AirPrint port from S3: URF RGB/mono, Bonjour, PCL 5 Color and CP2025 profile settings. S3 1.3.0 passed physical CP2025 tests; C6 hardware and firmware compilation pending. [PC testing instructions](AIRPRINT_TEST.md).
 
 ### Limitations
 
 - ESP32-C6 requires an external CH375B; its USB Serial/JTAG peripheral is not a printer USB Host. CH375 uses full-speed USB and 64-byte endpoint buffers; throughput depends on the bus, firmware and printer.
 - RAW/LPR forward the vendor driver's bytes unchanged. Other vendors depend on USB Printer Class compatibility and drivers capable of sending jobs through a network port.
-- IPP conversion targets HP P2015/P2015d PCL 5: A4, monochrome, 300/600 dpi, one copy and one active job. Color and universal PDF/PostScript/PCL XL conversion are not implemented.
+- IPP conversion targets HP P2015/P2015d PCL 5: A4, monochrome, 300/600 dpi, one copy and one active job. CP2025 RGB profile is experimental; universal PDF/PostScript/PCL XL conversion is not implemented.
 - CAPT and other proprietary host-based protocols are not converted; operation through a plain RAW/LPR bridge is not guaranteed.
-- AirPrint/URF, automatic Windows driver installation/WSD and Bluetooth printing are not implemented in this branch. ESP32-C6 supports BLE but not Classic Bluetooth/SPP.
+- AirPrint/URF is experimental; automatic Windows driver installation/WSD and Bluetooth printing are not implemented. ESP32-C6 supports BLE but not Classic Bluetooth/SPP.
 - No large-job spooling or full print queue. RAW/LPR block the main loop during transfer; cancellation cannot retract pages already sent.
 - IPP completion means USB transfer completion, not confirmed physical output. PJL status requires a compatible printer.
 - RAW/LPR/IPP ports are not protected by the web portal password; use a trusted LAN.
@@ -60,7 +58,7 @@ IPP status/cancel sockets are serviced between raster rows. Existing RAW/LPR
 handlers still block the main loop during their jobs; individual USB row
 writes and the final flush can wait for the printer.
 
-**AirPrint, Bluetooth and native PDF/JPEG input are not implemented.** The Android print service must rasterize PDFs. Cancellation
+**AirPrint is experimental; Bluetooth and native PDF/JPEG input are not implemented.** The Android print service must rasterize PDFs. Cancellation
 cannot retract pages already sent or printed. A completed IPP job means the
 USB transfer succeeded, not that physical paper output was confirmed.
 The portal password does not protect port 631.
