@@ -1,3 +1,8 @@
+## V0.2.4 (experimental)
+- Advertise real IEEE1284 model as IPP DNS-SD instance; keep hostname.
+- Expand SNMP system and RAW channel OIDs, support GETBULK and query trace.
+- Native Windows driver selection pending real network testing.
+
 ## V0.2.3 (experimental)
 - USB device ID, read-only SNMP discovery and IPP identity.
 - Buffered IPP socket reads, identical RGB row fast path and profiling.

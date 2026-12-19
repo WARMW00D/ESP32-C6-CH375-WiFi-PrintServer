@@ -1,5 +1,5 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (V0.2.3) — WiFi принт-сервер:
+//  esp32-c6-ch375-printserver.ino  (V0.2.4) — WiFi принт-сервер:
 //  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
 //  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
 //  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
@@ -1524,7 +1524,7 @@ const dict = {
       "Device type — <b>TCP/IP Device</b>, hostname/IP — <b>{ip}</b>",
       "Protocol — either <b>HP Jetdirect - Socket</b> (Raw, 9100) or <b>LPD</b> (LPR, 515)",
       "If Windows won't let you pick LPR directly — add it via \"Special\", protocol LPR",
-      "Make sure <b>\"SNMP Status Enabled\"</b> is unchecked — the printer doesn't support it",
+      "SNMP community: <b>public</b> (read-only). Disable status monitoring if the Windows port reports offline incorrectly.",
       "For the driver, pick the already-installed <b>{model}</b>"
     ],
     macSteps:[
@@ -1557,7 +1557,7 @@ const dict = {
       "Тип устройства — <b>Устройство TCP/IP</b>, имя узла/IP — <b>{ip}</b>",
       "Протокол — либо <b>HP Jetdirect - Socket</b> (Raw, 9100), либо <b>LPD</b> (LPR, 515)",
       "Если Windows не даёт выбрать LPR напрямую — добавьте через «Особый», протокол LPR",
-      "Убедитесь, что <b>«Включить состояние SNMP»</b> снято — принтер это не поддерживает",
+      "SNMP community: <b>public</b> (только чтение). Если Windows ошибочно показывает «Не в сети», отключите опрос состояния.",
       "В качестве драйвера выберите уже установленный <b>{model}</b>"
     ],
     macSteps:[
@@ -1808,6 +1808,18 @@ void handleSave() {
   ESP.restart();
 }
 
+String discoveredPrinterModel() {
+  auto idModel=printerdiscovery::modelFromId(printerDeviceId.c_str());
+  if(!idModel.empty())return String(idModel.c_str());
+  if(printerModel.length())return printerModel;
+  return String(MDNS_HOST);
+}
+
+void snmpDiscoveryTrace(uint8_t op,const printerdiscovery::Oid &key,bool found) {
+  Serial.printf("[SNMP] %s %s -> %s\n",op==0xA0?"GET":op==0xA1?"GETNEXT":"GETBULK",
+                printerdiscovery::oidText(key).c_str(),found?"OK":"not found");
+}
+
 // SNMP discovery only on trusted station LAN, no SET or printer I/O.
 void pollPrinterDiscovery() {
   if(WiFi.status()!=WL_CONNECTED) return;
@@ -1817,25 +1829,28 @@ void pollPrinterDiscovery() {
   uint8_t packet[1472];
   int got=discoveryUdp.read(packet,n);
   if(got!=n) return;
+  String actualModel=discoveredPrinterModel();
+  Serial.printf("[SNMP] RX %d bytes from %s\n",got,discoveryUdp.remoteIP().toString().c_str());
   auto reply=printerdiscovery::respond(packet,size_t(got),{
-    printerModel.c_str(), printerSerial.c_str(), printerDeviceId.c_str(),
-    printerReady, mobileIpp.busy(), usbPortStatus
-  });
+    actualModel.c_str(), printerSerial.c_str(), printerDeviceId.c_str(),
+    printerReady, mobileIpp.busy(), usbPortStatus, uint32_t(millis()/10)
+  },snmpDiscoveryTrace);
   if(!reply.empty()) {
     discoveryUdp.beginPacket(discoveryUdp.remoteIP(),discoveryUdp.remotePort());
-    discoveryUdp.write(reply.data(),reply.size());discoveryUdp.endPacket();
-  }
+    discoveryUdp.write(reply.data(),reply.size());
+    int ok=discoveryUdp.endPacket(); Serial.printf("[SNMP] TX %u bytes (%d)\n",unsigned(reply.size()),ok);
+  } else Serial.println("[SNMP] No reply: unsupported or malformed request");
 }
 
 void refreshMobilePrintProfile() {
   if (mobileIpp.busy() || jobInProgress) return;
-  String model = printerModel; model.toLowerCase();
+  String actualModel=discoveredPrinterModel();
+  String model=actualModel; model.toLowerCase();
   const bool cp = model.indexOf("cp2025") >= 0;
   bool color = mobileProfile == "color" || (mobileProfile == "auto" && cp);
   bool duplex = mobileDuplex == "on" || (mobileDuplex == "auto" &&
     (model.indexOf("p2015") >= 0 || model.indexOf("cp2025dn") >= 0 || model.indexOf("cp2025d") >= 0));
-  const char *name = color ? "HP Color LaserJet CP2025 ESP32" : "HP LaserJet ESP32";
-  mobileIpp.configure(airprintEnabled, color, duplex, printerModel.length() ? printerModel.c_str() : name, printerDeviceId.c_str());
+  mobileIpp.configure(airprintEnabled, color, duplex, actualModel.c_str(), printerDeviceId.c_str());
 }
 
 void handleAirPrintSettings() {
@@ -2009,7 +2024,8 @@ void startNetworkServices() {
   }
   webPortalBegin();
   ssdpBegin();
-  discoveryUdp.stop(); discoveryUdp.begin(161);
+  discoveryUdp.stop();
+  Serial.printf("[SNMP] UDP 161 listen: %s\n",discoveryUdp.begin(161)?"OK":"FAILED");
   rawServer.begin();   // no-op when already listening
   lprServer.begin();
   mobileIpp.begin();
