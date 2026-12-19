@@ -1,5 +1,5 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (V0.1.12) — WiFi принт-сервер:
+//  esp32-c6-ch375-printserver.ino  (V0.2.0) — WiFi принт-сервер:
 //  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
 //  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
 //  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
@@ -610,6 +610,8 @@ WiFiServer lprServer(LPR_PORT);
 WebServer configServer(80);
 WiFiUDP ssdpUdp;
 Preferences prefs;
+bool airprintEnabled = true;
+String mobileProfile = "auto", mobileDuplex = "auto";
 
 String savedSsid, savedPassword;
 bool savedIsEnterprise = false;
@@ -941,16 +943,16 @@ void updateLed() {
 // Вызывается после: подключения к WiFi, изменения состояния принтера,
 // обновления PJL-статуса, завершения задания печати.
 bool pjlStatusIsReady(int code) {
-  return code == 0 || code == 10001;
+  return code == 0 || code == 10001 || code == 10003 || code == 10023;
 }
 
 void recomputeIdleLedState() {
   if (WiFi.status() != WL_CONNECTED) return; // о подключении сигнализирует сам connectWiFi()
   if (!printerReady) { currentLedState = LED_STATE_WAITING_PRINTER; return; }
-  // CODE=0 and CODE=10001 both mean ready for this printer.
+  // CP2025 10003/10023 are normal initialization/printing states.
   // Unknown/unavailable codes remain informational warnings only.
   if (printerHasInEndpoint && !pjlStatusIsReady(printerStatusCode)) { currentLedState = LED_STATE_PRINTER_ERROR; return; }
-  currentLedState = LED_STATE_IDLE_READY;
+  currentLedState = (printerStatusCode == 10003 || printerStatusCode == 10023) ? LED_STATE_PRINTING : LED_STATE_IDLE_READY;
 }
 
 // Принтер готов принять новое задание: аппаратно на связи и не занят
@@ -1447,13 +1449,14 @@ button.wide{margin-top:10px;width:100%;padding:10px;background:#3b82f6;color:#ff
 </div>
 
 <div class="card instructions">
-  <h3>Android / Poco · IPP</h3>
+  <h3>Android / iOS · IPP / AirPrint</h3>
+  <p><a href="/airprint" style="color:#8ed0ff">AirPrint / IPP · Settings / Настройки</a></p>
   <ol id="l_androidSteps"></ol>
 </div>
 <script>
 const dict = {
   en: {
-    androidSteps: ["Connect the phone to the same Wi-Fi network or the ESP32 access point.", "Search Android settings for Printing and enable the Default Print Service or Mopria Print Service.", "Open a document → Print → HP P2015 ESP32. If discovery fails, add the printer by IP: <b>{ip}</b>.", "Choose A4, monochrome, one copy and one-sided printing. Server resolution is 600 dpi (300 dpi also supported).", "Experimental Android support: phone testing required. AirPrint and Bluetooth are not enabled yet."],
+    androidSteps: ["Connect the phone to the same Wi-Fi network or the ESP32 access point.", "Search Android settings for Printing and enable the Default Print Service or Mopria Print Service.", "Open a document → Print → HP LaserJet ESP32 / CP2025 ESP32. If discovery fails, add the printer by IP: <b>{ip}</b>.", "Choose A4, monochrome, one copy and one-sided printing. Server resolution is 600 dpi (300 dpi also supported).", "Experimental Android support: phone testing required. AirPrint is experimental; use iOS Print on the same Wi-Fi. Bluetooth is not supported."],
     title:"ESP32 Print Server", subtitle:"WiFi → USB bridge", printerCard:"Printer",
     status:"Status", manufacturer:"Manufacturer", model:"Model", serial:"Serial number",
     usbCard:"USB Connection", status2:"Status", devAddr:"Device address", bulkOut:"Bulk OUT",
@@ -1486,7 +1489,7 @@ const dict = {
     ]
   },
   ru: {
-    androidSteps: ["Подключите телефон к той же Wi-Fi сети или точке доступа ESP32.", "В настройках Android найдите «Печать» и включите стандартную службу печати или Mopria Print Service.", "Откройте документ → Печать → HP P2015 ESP32. Если принтер не найден, добавьте его по IP: <b>{ip}</b>.", "Выберите A4, чёрно-белую печать, один экземпляр и одностороннюю печать. Разрешение сервера — 600 dpi (300 dpi also supported).", "Экспериментальная поддержка Android: требуется проверка на телефоне. AirPrint и Bluetooth пока не включены."],
+    androidSteps: ["Подключите телефон к той же Wi-Fi сети или точке доступа ESP32.", "В настройках Android найдите «Печать» и включите стандартную службу печати или Mopria Print Service.", "Откройте документ → Печать → HP LaserJet ESP32 / CP2025 ESP32. Если принтер не найден, добавьте его по IP: <b>{ip}</b>.", "Выберите A4, чёрно-белую печать, один экземпляр и одностороннюю печать. Разрешение сервера — 600 dpi (300 dpi also supported).", "Экспериментальная поддержка Android: требуется проверка на телефоне. AirPrint экспериментальный; Bluetooth не поддерживается."],
     title:"ESP32 Print Server", subtitle:"WiFi → USB мост", printerCard:"Принтер",
     status:"Статус", manufacturer:"Производитель", model:"Модель", serial:"Серийный номер",
     usbCard:"USB-подключение", status2:"Статус", devAddr:"Адрес устройства", bulkOut:"Bulk OUT",
@@ -1655,7 +1658,8 @@ small{color:#64748b}
 <button type="submit" id="l_submit">Save and connect</button>
 </form>
 <div class="card instructions">
-  <h3>Android / Poco · IPP</h3>
+  <h3>Android / iOS · IPP / AirPrint</h3>
+  <p><a href="/airprint" style="color:#8ed0ff">AirPrint / IPP · Settings / Настройки</a></p>
   <ol id="l_androidSteps"></ol>
 </div>
 <script>
@@ -1756,6 +1760,57 @@ void handleSave() {
   ESP.restart();
 }
 
+void refreshMobilePrintProfile() {
+  if (mobileIpp.busy() || jobInProgress) return;
+  String model = printerModel; model.toLowerCase();
+  const bool cp = model.indexOf("cp2025") >= 0;
+  bool color = mobileProfile == "color" || (mobileProfile == "auto" && cp);
+  bool duplex = mobileDuplex == "on" || (mobileDuplex == "auto" &&
+    (model.indexOf("p2015") >= 0 || model.indexOf("cp2025dn") >= 0 || model.indexOf("cp2025d") >= 0));
+  const char *name = color ? "HP Color LaserJet CP2025 ESP32" : "HP LaserJet ESP32";
+  mobileIpp.configure(airprintEnabled, color, duplex, name);
+}
+
+void handleAirPrintSettings() {
+  if (!checkPortalAuth()) return;
+  String page = "<!doctype html><html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>AirPrint</title>"
+    "<style>body{background:#121820;color:#dfe8ef;font:16px system-ui;max-width:560px;margin:32px auto;padding:16px}a{color:#8ed0ff}label{display:block;margin:20px 0}select,button{padding:10px;font:inherit}</style>"
+    "<a href='/'>← Dashboard / Панель</a><h1>AirPrint / IPP</h1><form action='/airprint' method='POST'><label><input type='checkbox' name='air' value='1' ";
+  if (airprintEnabled) page += "checked";
+  page += "> AirPrint (URF / Bonjour)</label><label>Printer / Принтер<br><select name='profile'>";
+  for (const char* v : {"auto", "mono", "color"}) {
+    page += "<option value='" + String(v) + "'";
+    if (mobileProfile == v) page += " selected";
+    page += ">";
+    page += strcmp(v,"auto")==0 ? "Auto / Авто" : strcmp(v,"mono")==0 ? "PCL mono / Ч-б" : "HP CP2025 RGB";
+    page += "</option>";
+  }
+  page += "</select></label><label>Duplex / Дуплекс<br><select name='duplex'>";
+  for (const char* v : {"auto", "off", "on"}) {
+    page += "<option value='" + String(v) + "'";
+    if (mobileDuplex == v) page += " selected";
+    page += ">";
+    page += strcmp(v,"auto")==0 ? "Auto / Авто" : strcmp(v,"off")==0 ? "Off / Нет" : "On / Есть";
+    page += "</option>";
+  }
+  page += "</select></label><button>Save / Сохранить</button></form></html>";
+  configServer.send(200, "text/html; charset=utf-8", page);
+}
+
+void handleAirPrintSave() {
+  if (!checkPost()) return;
+  if (mobileIpp.busy() || jobInProgress) { configServer.send(409, "text/plain", "Print job active"); return; }
+  String p = configServer.arg("profile"), d = configServer.arg("duplex");
+  if (!(p == "auto" || p == "mono" || p == "color") || !(d == "auto" || d == "off" || d == "on")) {
+    configServer.send(400, "text/plain", "Bad settings"); return;
+  }
+  airprintEnabled = configServer.hasArg("air"); mobileProfile = p; mobileDuplex = d;
+  prefs.begin("mobileprint", false);
+  prefs.putBool("air", airprintEnabled); prefs.putString("profile", p); prefs.putString("duplex", d); prefs.end();
+  refreshMobilePrintProfile();
+  configServer.sendHeader("Location", "/airprint"); configServer.send(303);
+}
+
 void handleApiStatus() {
   if (!checkPortalAuth()) return;
   char hexBuf[8];
@@ -1832,6 +1887,8 @@ void webPortalBegin() {
   configServer.on("/save", HTTP_POST, handleSave);
   configServer.on("/scan", HTTP_GET, handleScan);
   configServer.on("/api/status", HTTP_GET, handleApiStatus);
+  configServer.on("/airprint", HTTP_GET, handleAirPrintSettings);
+  configServer.on("/airprint", HTTP_POST, handleAirPrintSave);
   configServer.on("/description.xml", HTTP_GET, handleDescriptionXml);
   configServer.on("/portal-password", HTTP_POST, handleSetPortalPassword);
   configServer.on("/reset-wifi", HTTP_POST, handleResetWifi);
@@ -1896,6 +1953,7 @@ void startConfigPortal() {
     checkResetButton(); // также обновляет LED каждую итерацию
     checkPrinterConnection();
     pollPrinterStatus();
+    refreshMobilePrintProfile();
     mobileIpp.poll();
     servePrintClients();
     serveLprClients();
@@ -2243,6 +2301,11 @@ void setup() {
     }
   }
 
+  prefs.begin("mobileprint", true);
+  airprintEnabled = prefs.getBool("air", true);
+  mobileProfile = prefs.getString("profile", "auto");
+  mobileDuplex = prefs.getString("duplex", "auto"); prefs.end();
+  refreshMobilePrintProfile();
   loadWifiCredentials();
   // Without a saved or reachable network the setup AP runs; it returns once
   // the saved network is reachable again.
@@ -2262,7 +2325,8 @@ void loop() {
   }
   checkPrinterConnection();
   pollPrinterStatus();
-  mobileIpp.poll();
+  refreshMobilePrintProfile();
+    mobileIpp.poll();
   configServer.handleClient();
   ssdpLoop();
   servePrintClients();
