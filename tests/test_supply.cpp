@@ -45,5 +45,66 @@ int main(){
  assert(!complete("<cmd>EndJobResponse</cmd><cmd>GetStatusResponse",true));
  assert(complete("<cmd>GetStatusResponse</cmd>",true));
  assert(percentage("101")==-1&&percentage("-1")==-1&&percentage("100")==100&&percentage("0")==0);
+ // Request formatting and exact legacy A/B compatibility.
+ const auto req=request(false), legacy=request(true);
+ assert(req.find("Connection: close\r\n")!=std::string::npos);
+ assert(req.substr(req.size()-4)=="\r\n\r\n");
+ for(size_t j=0;j<req.size();++j)if(req[j]=='\n')assert(j>0&&req[j-1]=='\r');
+ assert(legacy=="GET /hp/device/info_device_status.xml HTTP/1.0\nContent-Length:0\nHost:localhost\nUser-Agent:ESP32-PrintServer\n\n");
+ assert(request()==(EWS_HTTP_LEGACY?legacy:req));
+ assert(ewsBackoffMs(1,0,5000,0)==2);
+ assert(ewsBackoffMs(5,0,5000,0)==32);
+ assert(ewsBackoffMs(6,0,5000,0)==50);
+ assert(ewsBackoffMs(1000,4997,5000,0)==3);
+ assert(ewsBackoffMs(1000,0,5000,14998)==2);
+ assert(ewsBackoffMs(1000,5000,5000,5000)==0);
+ assert(ewsBackoffMs(0,0,5000,0)==0);
+ assert(ewsSample("abc\r\n",false)=="abc\\r\\n");
+ assert(ewsSample("abcdef",true,3)=="def");
+ assert(ewsSample(std::string("\x00\x1b",2),false)=="\\x00\\x1B");
+ assert(ewsSummary(completeFields)=="HTTP start=yes, XML root=yes, XML end=no, percent=4, pages=4");
+ assert(ewsSummary(completeFields.substr(0,completeFields.size()-12)).find("pages=3")!=std::string::npos);
+ // HPLIP exact format and explicit probes.
+ assert(hplipRequest()=="GET /hp/device/info_device_status.xml HTTP/1.0\nContent-Length:0\nHost:localhost\nUser-Agent:hplip\n\n");
+ assert(hplipRequest(true).find("/hp/device/info_ssp.xml")!=std::string::npos);
+ assert(rangeRequest(1872).find("Range: bytes=1872-\r\n")!=std::string::npos);
+ const std::string header="HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n";
+ assert(httpStatus(header)==200&&httpBodyOffset(header)==header.size());
+ assert(rangeOffset(header+"abc")==3);
+ assert(rangeOffset(header+"</DeviceStatusPage>")==std::string::npos);
+ assert(rangeOffset("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx")==std::string::npos);
+ assert(httpStatus("HTTP/1.1 2000 fake")==-1);
+ assert(contentRange("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-9/10\r\n\r\nxyz")==" bytes 3-9/10");
+ assert(complete("<SuppliesStatusPage></SuppliesStatusPage>",false));
+ // Missing fields do not erase prior observations; age and freshness independent.
+ HpCache cache;
+ cache.update(live,1000);
+ assert(cache.levels().size()==4&&!cache.stale());
+ cache.update(cutYellow,2000);
+ assert(cache.levels().size()==4&&cache.stale());
+ auto y=cache.find("Yellow");
+ assert(y&&y->percent.value==62&&!y->percent.stale&&y->percent.readAt==2000);
+ assert(y->pages.value==1626&&y->pages.stale&&y->pages.readAt==1000);
+ cache.update(Snapshot{},3000);assert(cache.find("Yellow")->percent.stale);
+ cache.clear();assert(cache.levels().empty()&&!cache.stale());
+ // Actual observed SSP structure: numeric SuppliesStatus in each
+ // cartridge, individual fields complete, outer XML cut at </Y.
+ const std::string ssp="HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n<SuppliesStatusPage xmlns=\"urn:test\">"
+ "<BlackSupply><SuppliesStatus>0</SuppliesStatus><PartNumber>CC530A</PartNumber><PercentRemaining>28</PercentRemaining><PagesRemaining>1104</PagesRemaining></BlackSupply>"
+ "<CyanSupply><SuppliesStatus>0</SuppliesStatus><PercentRemaining>41</PercentRemaining><PagesRemaining>1085</PagesRemaining></CyanSupply>"
+ "<MagentaSupply><SuppliesStatus>0</SuppliesStatus><PercentRemaining>57</PercentRemaining><PagesRemaining>2061</PagesRemaining></MagentaSupply>"
+ "<YellowSupply><SuppliesStatus>0</SuppliesStatus><PercentRemaining>62</PercentRemaining><PagesRemaining>1638</PagesRemaining><Coverage8PercentAndHigher>288</Coverage8PercentAndHigher></Y";
+ const auto sp=hp(ssp);
+ assert(sp.partial&&sp.levels.size()==4&&hpColorFieldsComplete(ssp)&&hpHasNumbers(sp));
+ assert(sp.levels[3].percent==62&&sp.levels[3].pages==1638);
+ assert(!complete(ssp,false));
+ assert(ewsSummary(ssp)=="HTTP start=yes, XML root=yes, XML end=no, percent=4, pages=4");
+ const auto spFull=ssp+"ellowSupply></SuppliesStatusPage>";
+ assert(!hp(spFull).partial&&complete(spFull,false));
+ const auto spCut=ssp.substr(0,ssp.find("1638")+2);
+ assert(hp(spCut).levels.size()==4&&hp(spCut).levels[3].pages==-1&&!hpColorFieldsComplete(spCut));
+ assert(!hpHasNumbers(hp("HTTP/1.1 404 Error\r\n\r\n<SuppliesStatusPage></SuppliesStatusPage>")));
+ const auto mono=hp("HTTP/1.1 200 OK\r\n\r\n<SuppliesStatusPage><BlackSupply><SuppliesStatus>0</SuppliesStatus><PercentRemaining>50</PercentRemaining></BlackSupply></SuppliesStatusPage>");
+ assert(hpHasNumbers(mono)&&mono.levels.size()==1&&!mono.partial);
  std::cout<<"USB descriptor, HP EWS XML and Canon IVEC parser tests passed\n";
 }

@@ -81,14 +81,17 @@ inline Snapshot hp(const std::string& raw){
         httpOk=true;
     }
     size_t root=xml.find("<devicestatuspage");
+    bool ssp=false;
     std::string rootEnd="</devicestatuspage>";
-    if(root==std::string::npos){root=xml.find("<suppliesstatuspage");rootEnd="</suppliesstatuspage>";}
+    if(root==std::string::npos){root=xml.find("<suppliesstatuspage");rootEnd="</suppliesstatuspage>";ssp=true;}
     if(root==std::string::npos)return s;
     auto rootOpenEnd=xml.find('>',root);
     if(rootOpenEnd==std::string::npos)return s;
-    size_t p=xml.find("<suppliesstatus>",rootOpenEnd);
+    // SSP places the cartridge blocks directly under SuppliesStatusPage.
+    // The per-cartridge <SuppliesStatus> is numeric, not a container.
+    size_t p=ssp?rootOpenEnd+1:xml.find("<suppliesstatus>",rootOpenEnd);
     if(p==std::string::npos)return s;
-    size_t e=xml.find("</suppliesstatus>",p);
+    size_t e=ssp?xml.find(rootEnd,p):xml.find("</suppliesstatus>",p);
     size_t rootClose=xml.find(rootEnd,rootOpenEnd);
     s.partial=!httpOk||e==std::string::npos||rootClose==std::string::npos;
     size_t stop=e==std::string::npos?xml.size():e;
@@ -114,6 +117,10 @@ inline Snapshot hp(const std::string& raw){
     }
     if(s.partial&&!s.levels.empty())s.detail="Partial USB reply: only fully received values shown.";
     return s;
+}
+inline bool hpHasNumbers(const Snapshot& snapshot){
+    for(const auto& l:snapshot.levels)if(l.percent>=0||l.pages>=0)return true;
+    return false;
 }
 // A shortened idle wait is safe only when the full set of common CMYK
 // readings (percent AND estimated pages) is already present. Keep the
@@ -145,6 +152,116 @@ inline Snapshot canon(const std::string& raw){
     else if(raw.find("MarkerSupplyAttention")!=std::string::npos||raw.find("MarkerSupplyLow")!=std::string::npos)s.detail="Supply low";
     return s;
 }
-inline std::string request(){return "GET /hp/device/info_device_status.xml HTTP/1.0\nContent-Length:0\nHost:localhost\nUser-Agent:ESP32-PrintServer\n\n";}
-inline bool complete(const std::string& s,bool isCanon){if(isCanon){auto p=s.find("GetStatusResponse");return p!=std::string::npos&&s.find("</cmd>",p)!=std::string::npos;}return lower(s).find("</devicestatuspage>")!=std::string::npos;}
+// Alternate legacy request is a compile-time A/B option for older USB EWS.
+#ifndef EWS_HTTP_LEGACY
+#define EWS_HTTP_LEGACY 0
+#endif
+inline std::string request(bool legacy=EWS_HTTP_LEGACY!=0){
+    if(legacy)return "GET /hp/device/info_device_status.xml HTTP/1.0\nContent-Length:0\nHost:localhost\nUser-Agent:ESP32-PrintServer\n\n";
+    return "GET /hp/device/info_device_status.xml HTTP/1.0\r\n"
+           "Content-Length: 0\r\nHost: localhost\r\nUser-Agent: ESP32-PrintServer\r\n"
+           "Connection: close\r\n\r\n";
+}
+// HPLIP-compatible request, and explicit read-only diagnostic probes.
+// The alternative path is fixed; no arbitrary HTTP command is exposed.
+inline std::string hplipRequest(bool ssp=false){
+    return std::string("GET ")+(ssp?"/hp/device/info_ssp.xml":"/hp/device/info_device_status.xml")+
+        " HTTP/1.0\nContent-Length:0\nHost:localhost\nUser-Agent:hplip\n\n";
+}
+inline int httpStatus(const std::string& raw){
+    if(raw.compare(0,5,"HTTP/")!=0)return -1;
+    auto p=raw.find(' ');
+    if(p==std::string::npos||p+4>=raw.size())return -1;
+    int status=0;
+    for(size_t j=p+1;j<p+4;++j){if(raw[j]<'0'||raw[j]>'9')return -1;status=status*10+raw[j]-'0';}
+    if(raw[p+4]!=' '&&raw[p+4]!='\r'&&raw[p+4]!='\n')return -1;
+    return status;
+}
+inline size_t httpBodyOffset(const std::string& raw){
+    if(httpStatus(raw)<0)return std::string::npos;
+    auto p=raw.find("\r\n\r\n");if(p!=std::string::npos)return p+4;
+    p=raw.find("\n\n");return p==std::string::npos?p:p+2;
+}
+inline size_t rangeOffset(const std::string& raw){
+    auto p=httpBodyOffset(raw);
+    if(httpStatus(raw)!=200||p==std::string::npos||p>=raw.size())return std::string::npos;
+    auto header=lower(raw.substr(0,p));
+    if(header.find("transfer-encoding:")!=std::string::npos||header.find("content-encoding:")!=std::string::npos)return std::string::npos;
+    if(lower(raw).find("</devicestatuspage>")!=std::string::npos)return std::string::npos;
+    return raw.size()-p; // Range is a BODY offset, never the USB byte count.
+}
+inline std::string rangeRequest(size_t offset){
+    return "GET /hp/device/info_device_status.xml HTTP/1.1\r\nHost: localhost\r\nUser-Agent: hplip\r\nConnection: close\r\nRange: bytes="+std::to_string(offset)+"-\r\n\r\n";
+}
+inline std::string contentRange(const std::string& raw){
+    auto n=httpBodyOffset(raw);if(n==std::string::npos)return {};
+    auto h=raw.substr(0,n),l=lower(h);
+    auto p=l.find("\ncontent-range:");if(p==std::string::npos)return {};
+    p+=15;auto e=h.find_first_of("\r\n",p);
+    return h.substr(p,e==std::string::npos?e:e-p);
+}
+// Cache each valid number independently, for the current attached printer only.
+// An absent/truncated field never overwrites a previously validated number.
+struct HpField {int value;uint32_t readAt;bool stale;HpField(int v=-1,uint32_t t=0,bool old=false):value(v),readAt(t),stale(old){}};
+struct HpCachedLevel {const char* name;HpField percent,pages;};
+class HpCache {
+    std::vector<HpCachedLevel> items;
+public:
+    HpCache(){clear();}
+    void clear(){items.clear();for(auto name:{"Black","Cyan","Magenta","Yellow"})items.push_back({name,{},{}});}
+    const HpCachedLevel* find(const char* name)const{
+        for(const auto& item:items)if(std::string(item.name)==name)return &item;
+        return nullptr;
+    }
+    void update(const Snapshot& fresh,uint32_t now){
+        for(auto& c:items){
+            c.percent.stale=c.percent.value>=0;c.pages.stale=c.pages.value>=0;
+            for(const auto& l:fresh.levels)if(std::string(l.name)==c.name){
+                if(l.percent>=0)c.percent={l.percent,now,false};
+                if(l.pages>=0)c.pages={l.pages,now,false};
+            }
+        }
+    }
+    std::vector<Level> levels()const{
+        std::vector<Level> out;
+        for(const auto& c:items)if(c.percent.value>=0||c.pages.value>=0)
+            out.push_back({c.name,c.percent.value,c.pages.value});
+        return out;
+    }
+    bool stale()const{for(const auto& c:items)if(c.percent.stale||c.pages.stale)return true;return false;}
+};
+// Back off on successive ZLPs; never extend the original idle/read deadlines.
+inline uint32_t ewsBackoffMs(unsigned streak,uint32_t idle,uint32_t idleLimit,
+                            uint32_t elapsed,uint32_t totalLimit=15000){
+    if(!streak||idle>=idleLimit||elapsed>=totalLimit)return 0;
+    const uint32_t pause=streak>=6?50u:(1u<<streak);
+    return std::min(pause,std::min(idleLimit-idle,totalLimit-elapsed));
+}
+// Sanitise control/binary bytes so reply samples do not alter terminal state.
+inline std::string ewsSample(const std::string& raw,bool tail,size_t limit=128){
+    const size_t n=std::min(raw.size(),limit),start=tail?raw.size()-n:0;
+    std::string out;
+    const char* hex="0123456789ABCDEF";
+    for(size_t p=start;p<start+n;++p){
+        unsigned char c=raw[p];
+        if(c=='\r')out+="\\r";
+        else if(c=='\n')out+="\\n";
+        else if(c=='\t')out+="\\t";
+        else if(c=='\\')out+="\\\\";
+        else if(c>=32&&c<=126)out+=char(c);
+        else{out+="\\x";out+=hex[c>>4];out+=hex[c&15];}
+    }
+    return out;
+}
+inline std::string ewsSummary(const std::string& raw){
+    const auto xml=lower(raw);
+    const auto snap=hp(raw);
+    unsigned percent=0,pages=0;
+    for(const auto& l:snap.levels){if(l.percent>=0)++percent;if(l.pages>=0)++pages;}
+    return std::string("HTTP start=")+(xml.compare(0,5,"http/")==0?"yes":"no")+
+        ", XML root="+((xml.find("<devicestatuspage")!=std::string::npos||xml.find("<suppliesstatuspage")!=std::string::npos)?"yes":"no")+
+        ", XML end="+((xml.find("</devicestatuspage>")!=std::string::npos||xml.find("</suppliesstatuspage>")!=std::string::npos)?"yes":"no")+
+        ", percent="+std::to_string(percent)+", pages="+std::to_string(pages);
+}
+inline bool complete(const std::string& s,bool isCanon){if(isCanon){auto p=s.find("GetStatusResponse");return p!=std::string::npos&&s.find("</cmd>",p)!=std::string::npos;}auto xml=lower(s);return xml.find("</devicestatuspage>")!=std::string::npos||xml.find("</suppliesstatuspage>")!=std::string::npos;}
 }

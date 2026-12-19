@@ -1,3 +1,23 @@
+## V0.2.16
+
+- Promote the hardware-tested HP SSP-first manual supplies path to production. All four toner percentages and page estimates were received in about 0.53 s even with a truncated XML trailer; retain the partial flag and per-field cache freshness.
+- Keep CH375_FAST_BUS=3 by default; keep verbose EWS packet and reply logging optional via PRINTSERVER_DEBUG.
+- Require two consecutive TEST_CONNECT disconnect indications before resetting printer state; GET_PORT_STATUS failure remains unknown, not a disconnect. This change is host-tested only.
+- Canon IVEC remains unverified on physical Canon hardware. Printing encoders are unchanged.
+
+## V0.2.15 (test)
+
+- HP EWS: prefer HPLIP LF info_ssp.xml; parse direct cartridge blocks from SuppliesStatusPage. Fall back to Device Status when no valid values were returned. Short idle after all eight CMYK fields. Keep partial XML flag and mark complete readings separately.
+- Replace unsupported Range probe with direct Device Status LF comparison.
+
+## V0.2.14 (test)
+
+- HP EWS: HPLIP-compatible request, explicit SSP/CRLF and HTTP Range probes, per-field in-memory cache with freshness and age. No automatic range merging.
+
+## V0.2.13 (test)
+
+- HP EWS: standard CRLF request and Connection: close, legacy request A/B option, bounded ZLP backoff, reply boundary diagnostics.
+
 ## V0.2.12
 
 - Default to hardware-tested CH375_FAST_BUS=3, with faster read/write strobes and command-specific response waits. Modes 0–2 remain available.

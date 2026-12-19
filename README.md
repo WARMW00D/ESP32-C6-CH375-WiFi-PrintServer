@@ -1,10 +1,12 @@
 # ESP32-C6-CH375-PrintServer
 
+**HP supplies:** manual EWS reads via CH375B are hardware-tested. SSP is preferred, with Device Status fallback and stale-field labels. [Diagnostics](EWS_TEST.md).
+
 > **Quiet diagnostics:** USB GET_PORT_STATUS instead of background PJL. Manual PJL available in AirPrint/IPP settings. [Test instructions](AIRPRINT_TEST.md).
 
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
-## Status — V0.2.12
+## Status — V0.2.16
 
 [Mode 3 benchmark and compatibility checks](FAST_BUS_TEST.md).
 
@@ -93,9 +95,9 @@ The portal password does not protect port 631.
 
 ## Supplies diagnostics
 
-**USB supplies status:** HP EWS XML reported CMYK toner levels on a physical S3-connected printer. Canon PIXMA IVEC parser support is unverified on hardware; no Canon BJL/CAPT converter is included. CH375B supplies transport remains hardware-unverified. The portal uses its selected UI language and color-coded bars; estimated remaining pages are shown when reported by the printer. Partial replies are labeled, and unavailable values remain unknown. IPP/SNMP cartridge reporting is not implemented.
+**USB supplies status:** HP EWS XML returned all four toner percentages and page estimates on a physical USB printer using CH375B (test V0.2.15: about 0.53 s). Canon PIXMA IVEC parser support is unverified on hardware; no Canon BJL/CAPT converter is included. The portal uses its selected UI language and color-coded bars; estimated remaining pages are shown when reported by the printer. Complete CMYK readings are reported as successful even when the XML trailer is missing; the raw response and partial flag remain available. Missing fields are unknown or explicitly marked as cached. IPP/SNMP cartridge reporting is not implemented.
 
-Open /supplies or the Supplies link on the dashboard. Manual refresh reads USB only when no print job is active. HP EWS XML uses a separate vendor-specific interface FF/01/01; Canon IVEC reads the printer bulk IN without sending a command (protocol approach from [ngxson/esp32-usb-to-airprint](https://github.com/ngxson/esp32-usb-to-airprint), MIT). No background supply polling. Unknown values remain unknown. This is diagnostic support only: Canon BJL raster printing is not implemented. See [SUPPLIES_TEST.md](SUPPLIES_TEST.md).
+Open /supplies or the Supplies link on the dashboard. Manual refresh reads USB only when no print job is active. HP EWS XML prefers `info_ssp.xml` with HPLIP LF requests and falls back to Device Status when no valid numbers arrive. It uses a separate vendor-specific interface FF/01/01; Canon IVEC reads the printer bulk IN without sending a command (protocol approach from [ngxson/esp32-usb-to-airprint](https://github.com/ngxson/esp32-usb-to-airprint), MIT). No background supply polling. Unknown values remain unknown. This is diagnostic support only: Canon BJL raster printing is not implemented. See [SUPPLIES_TEST.md](SUPPLIES_TEST.md).
 
 Menu previews reconstructed from the firmware UI (example data, not live device screenshots):
 
@@ -148,7 +150,7 @@ Automatic OEM-driver selection is not guaranteed. The Microsoft IPP driver insta
 
 [Test PDF (English)](test.pdf) is a one-page A4 color calibration sheet. Photograph: **Vultilion**, [source](https://www.flickr.com/photos/vultilion/6056698931/), [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/), cropped. The image is also distributed as `flower.jpg` in scikit-learn's sample dataset.
 
-`PRINTSERVER_DEBUG` defaults to `0` in the sketch. Set it to `1` for verbose IPP status requests, SNMP OID traces, SSDP traffic and detailed timing/profile output. Startup, errors and job summaries remain visible by default. See [AIRPRINT_TEST.md](AIRPRINT_TEST.md).
+`PRINTSERVER_DEBUG` defaults to `0` in the sketch. Set it to `1` for verbose IPP status requests, SNMP OID traces, SSDP traffic, EWS packet/reply diagnostics and detailed timing/profile output. Startup, errors and job summaries remain visible by default. See [AIRPRINT_TEST.md](AIRPRINT_TEST.md).
 
 **CH375 parallel bus:** `CH375_FAST_BUS=3` is the default. Modes 2, 1 (previous fast bus) and 0 (conservative GPIO) remain available for compatibility. In a hardware test, mode 3 reduced CH375 packet write time from 358 to 332 µs and the same color PDF transfer from 73.82 to 70.23 s. Three manual supplies reads returned all four levels in 393–394 ms. These are sample measurements, not guaranteed performance.
 

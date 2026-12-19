@@ -1,5 +1,5 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (V0.2.12) — WiFi принт-сервер:
+//  esp32-c6-ch375-printserver.ino  (V0.2.15) — WiFi принт-сервер:
 //  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
 //  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
 //  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
@@ -721,6 +721,11 @@ WiFiUDP discoveryUdp;
 String printerDeviceId;
 std::vector<supplydiag::Interface> supplyInterfaces;
 supplydiag::Snapshot supplySnapshot;
+supplydiag::HpCache hpSupplyCache;
+std::string supplyProbeRaw;
+String supplyProbeLabel;
+uint32_t supplyProbeGeneration=0;
+void handleSupplyProbe();
 std::string supplyRaw;
 String supplyResult="Not queried";
 uint16_t supplyVid=0;
@@ -996,6 +1001,8 @@ bool initPrinter(bool verbose = true) {
 
 void markPrinterDisconnected() {
   ++supplyGeneration;
+  hpSupplyCache.clear();supplySnapshot={};std::string().swap(supplyRaw);
+  std::string().swap(supplyProbeRaw);supplyProbeLabel="";
   printerReady = false;
   printerHasInEndpoint = false;
   printerStatusCode = -1;
@@ -1010,11 +1017,13 @@ void checkPrinterConnection() {
   static unsigned long lastCheckMs = 0;
   static unsigned long lastEnumAttemptMs = 0;
   static int enumFailStreak = 0;
+  static uint8_t disconnectStreak = 0;
   const unsigned long CHECK_INTERVAL_MS = 2000;
   if (millis() - lastCheckMs < CHECK_INTERVAL_MS) return;
   lastCheckMs = millis();
 
   bool alive = ch375CheckExist(0x5A);
+  if (!printerReady || !alive) disconnectStreak = 0;
   if (alive && !printerReady) {
     // Пока принтер физически выключен, CH375 всё равно жив и отвечает —
     // без бэкоффа мы долбили бы полную энумерацию (и лог) каждые 2с
@@ -1045,8 +1054,14 @@ void checkPrinterConnection() {
     // whether the printer is still on the USB bus, so a printer that was
     // switched off is noticed now instead of on the next failed transfer.
     if (ch375TestConnect() == CH375_USB_INT_DISCONNECT) {
-      Serial.println("[USB] Принтер отключён или выключен.");
-      markPrinterDisconnected();
+      // A single transient disconnect indication must not reset the USB session.
+      if (++disconnectStreak >= 2) {
+        disconnectStreak = 0;
+        Serial.println("[USB] Принтер отключён или выключен.");
+        markPrinterDisconnected();
+      }
+    } else {
+      disconnectStreak = 0;
     }
   }
 }
@@ -2073,11 +2088,11 @@ void handleAirPrintSave() {
   configServer.sendHeader("Location", "/airprint"); configServer.send(303);
 }
 
-bool collectSupplyRaw(bool canon,const supplydiag::Interface* ews,std::string& raw){
+bool collectSupplyRaw(bool canon,const supplydiag::Interface* ews,std::string& raw,const std::string& req){
   if(!canon&&!ews)return false;
   if(canon&&!printerHasInEndpoint)return false;
   if(!canon){
-    const auto req=supplydiag::request();
+    if(req.empty())return false;
     for(size_t p=0;p<req.size();){
       uint8_t n=uint8_t(std::min<size_t>(ews->outMps,req.size()-p));
       ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7,ewsOutToggle);
@@ -2092,7 +2107,7 @@ bool collectSupplyRaw(bool canon,const supplydiag::Interface* ews,std::string& r
     }
   }
   uint32_t start=millis(),lastData=start;uint8_t buf[64];
-  const char* stopReason="read limit";unsigned packets=0,zeros=0;
+  const char* stopReason="read limit";unsigned packets=0,zeros=0,zeroStreak=0;
   bool allFields=false;
   while(millis()-start<(canon?6000u:15000u)&&raw.size()<16384){
     uint8_t n=0;
@@ -2107,13 +2122,21 @@ bool collectSupplyRaw(bool canon,const supplydiag::Interface* ews,std::string& r
       }
       ewsInToggle=!ewsInToggle;n=ch375RdUsbDataInto(buf,sizeof(buf));
     }
-    if(!n){if(canon)break;++zeros;delay(1);continue;}
+    if(!n){
+      if(canon)break;
+      ++zeros;++zeroStreak;
+      const uint32_t now=millis();
+      const uint32_t pause=supplydiag::ewsBackoffMs(zeroStreak,now-lastData,allFields?300u:5000u,now-start);
+      if(pause)delay(pause);
+      continue;
+    }
+    zeroStreak=0;
     ++packets;lastData=millis();
     raw.append((const char*)buf,std::min<size_t>(n,16384-raw.size()));
     if(supplydiag::complete(raw,canon)){stopReason="XML end";break;}
     if(!canon)allFields=supplydiag::hpColorFieldsComplete(raw);
   }
-  if(!canon)Serial.printf("[Supplies] EWS IN: %u bytes, %u packets, %u ZLP, %lu ms, stop=%s\n",
+  if(!canon&&PRINTSERVER_DEBUG)Serial.printf("[Supplies] EWS IN: %u bytes, %u packets, %u ZLP, %lu ms, stop=%s\n",
     unsigned(raw.size()),packets,zeros,(unsigned long)(millis()-start),stopReason);
   return !raw.empty();
 }
@@ -2124,21 +2147,79 @@ bool supplyCacheValid(){return printerReady&&supplyCacheGeneration==supplyGenera
 bool isCanonSupply(){
   String id=printerDeviceId;id.toUpperCase();return supplyVid==0x04a9&&id.indexOf("IVEC")>=0;
 }
+void logEwsReply(const char* kind,const std::string& req,const std::string& raw){
+  if(!PRINTSERVER_DEBUG)return;
+  Serial.printf("[Supplies] EWS request: %s (%u bytes)\n",kind,unsigned(req.size()));
+  Serial.printf("[Supplies] EWS %s\n",supplydiag::ewsSummary(raw).c_str());
+  Serial.printf("[Supplies] EWS HTTP status=%d, bodyOffset=%ld, Content-Range=%s\n",
+    supplydiag::httpStatus(raw),supplydiag::httpBodyOffset(raw)==std::string::npos?-1L:long(supplydiag::httpBodyOffset(raw)),supplydiag::contentRange(raw).c_str());
+  if(!raw.empty()){
+    Serial.printf("[Supplies] EWS head: %s\n",supplydiag::ewsSample(raw,false).c_str());
+    Serial.printf("[Supplies] EWS tail: %s\n",supplydiag::ewsSample(raw,true).c_str());
+  }
+}
 void handleSupplyRefresh(){
   if(!checkPost())return;
   if(!printerReady||jobInProgress || mobileIpp.busy()){configServer.send(409,"text/plain","Printer unavailable or print job active");return;}
   auto generation=supplyGeneration;bool canon=isCanonSupply();
   const auto* ep=supplyVid==0x03f0?supplydiag::ews(supplyInterfaces):nullptr;
+  if(supplyCacheGeneration!=generation)hpSupplyCache.clear();
   supplySnapshot={};supplyRaw.clear();supplyUpdated=0;supplyCacheGeneration=generation;
   if(!canon&&!ep)supplyResult="No compatible supplies interface detected / Интерфейс не найден";
   else{
-    bool got=collectSupplyRaw(canon,ep,supplyRaw);
+    auto req=canon?std::string():supplydiag::hplipRequest(true);
+    bool got=collectSupplyRaw(canon,ep,supplyRaw,req);
     if(!printerReady||generation!=supplyGeneration){supplyRaw.clear();configServer.send(409,"text/plain","Printer changed");return;}
     if(got)supplySnapshot=canon?supplydiag::canon(supplyRaw):supplydiag::hp(supplyRaw);
+    const char* hpKind="info_ssp.xml (HPLIP LF)";
+    if(!canon&&!supplydiag::hpHasNumbers(supplySnapshot)){
+      logEwsReply(hpKind,req,supplyRaw);
+      // Older HP models may expose only the device-status endpoint.
+      delay(100);
+      supplyRaw.clear();supplySnapshot={};req=supplydiag::hplipRequest();
+      hpKind="info_device_status.xml (HPLIP LF fallback)";
+      got=collectSupplyRaw(false,ep,supplyRaw,req);
+      if(!printerReady||generation!=supplyGeneration){supplyRaw.clear();configServer.send(409,"text/plain","Printer changed");return;}
+      if(got)supplySnapshot=supplydiag::hp(supplyRaw);
+    }
     supplyResult=supplySnapshot.levels.empty()?"No valid levels / Нет данных":supplySnapshot.partial?"Partial USB reply / Неполный ответ USB":"OK";
     if(!supplySnapshot.levels.empty())supplyUpdated=millis();
     Serial.printf("[Supplies] %s: %u bytes, %u levels\n",canon?"Canon IVEC":"HP EWS",unsigned(supplyRaw.size()),unsigned(supplySnapshot.levels.size()));
+    if(!canon){
+      logEwsReply(hpKind,req,supplyRaw);
+      if(supplydiag::hpColorFieldsComplete(supplyRaw)){
+        supplyResult="All CMYK fields received";
+        if(supplySnapshot.partial)supplySnapshot.detail="All cartridge values received; XML trailer incomplete.";
+      }
+      hpSupplyCache.update(supplySnapshot,millis());
+      supplySnapshot.levels=hpSupplyCache.levels();
+      supplySnapshot.partial=supplySnapshot.partial||hpSupplyCache.stale();
+      if(hpSupplyCache.stale()){
+        if(supplyResult=="OK")supplyResult="Partial USB reply / Неполный ответ USB";
+        if(PRINTSERVER_DEBUG)Serial.println("[Supplies] Stored older field(s); not fresh USB values");
+      }
+    }
   }
+  configServer.sendHeader("Location","/supplies");configServer.send(303);
+}
+// Probes never overwrite the real supplies cache or concatenate dynamic XML.
+void handleSupplyProbe(){
+  if(!checkPost())return;
+  if(!printerReady||jobInProgress||mobileIpp.busy()){configServer.send(409,"text/plain","Printer unavailable or print job active");return;}
+  auto generation=supplyGeneration;
+  const auto* ep=supplyVid==0x03f0?supplydiag::ews(supplyInterfaces):nullptr;
+  if(!ep){configServer.send(400,"text/plain","No HP EWS interface");return;}
+  String kind=configServer.arg("kind");
+  std::string req;
+  String label;
+  if(kind=="ssp"){req=supplydiag::hplipRequest(true);label="info_ssp.xml (HPLIP)";}
+  else if(kind=="crlf"){req=supplydiag::request(false);label="Device status (CRLF)";}
+  else if(kind=="device"){req=supplydiag::hplipRequest();label="Device status (HPLIP LF)";}
+  else{configServer.send(400,"text/plain","Unknown probe");return;}
+  supplyProbeRaw.clear();supplyProbeLabel=label;supplyProbeGeneration=generation;
+  collectSupplyRaw(false,ep,supplyProbeRaw,req);
+  if(!printerReady||generation!=supplyGeneration){supplyProbeRaw.clear();configServer.send(409,"text/plain","Printer changed");return;}
+  logEwsReply(label.c_str(),req,supplyProbeRaw);
   configServer.sendHeader("Location","/supplies");configServer.send(303);
 }
 void handleSupplyStatus(){
@@ -2152,10 +2233,29 @@ void handleSupplyStatus(){
       else page+="<span data-ru='Неизвестно'>Unknown</span>";
       if(l.pages>=0)page+=String(" &mdash; ~")+l.pages+" <span data-ru='стр.'>pages</span>";
       else if(supplySnapshot.source=="HP EWS XML"&&l.percent>=0)page+=" &mdash; <span data-ru='остаток страниц неизвестен'>page estimate unknown</span>";
+      if(supplyVid==0x03f0){
+        const auto* c=hpSupplyCache.find(l.name);
+        if(c&&c->percent.stale)page+=String(" <span data-ru='(уровень из кэша, с: '>(cached level, s: </span>")+unsigned((millis()-c->percent.readAt)/1000)+")";
+        if(c&&c->pages.stale)page+=String(" <span data-ru='(страницы из кэша, с: '>(cached pages, s: </span>")+unsigned((millis()-c->pages.readAt)/1000)+")";
+      }
       page+="</p>";
     }
     if(!supplySnapshot.detail.empty())page+="<p>"+portalSupplyDetail(supplySnapshot.detail)+"</p>";
     if(!supplyRaw.empty())page+="<details><summary><span data-ru='Сырой ответ USB'>Raw USB reply</span></summary><pre>"+supplyHtmlEscape(String(supplyRaw.c_str()))+"</pre></details>";
+  }
+  if(printerReady&&supplyVid==0x03f0&&supplydiag::ews(supplyInterfaces)){
+    page+=supplyProbeGeneration==supplyGeneration&&supplyProbeLabel.length()?"<details open>":"<details>";
+    page+="<summary><span data-ru='Диагностика EWS'>EWS diagnostics</span></summary>"
+      "<form class='menu-actions' action='/supplies-probe' method='POST'>"
+      "<button class='menu-btn' name='kind' value='ssp'><span data-ru='Проверить SSP'>Test SSP</span></button>"
+      "<button class='menu-btn' name='kind' value='crlf'><span data-ru='Проверить CRLF'>Test CRLF</span></button>";
+    page+="<button class='menu-btn' name='kind' value='device'><span data-ru='Проверить Device Status'>Test Device Status</span></button>";
+    page+="</form>";
+    if(supplyProbeGeneration==supplyGeneration&&supplyProbeLabel.length()){
+      page+="<p>"+supplyHtmlEscape(supplyProbeLabel)+"; HTTP "+supplydiag::httpStatus(supplyProbeRaw)+"</p>";
+      page+="<pre>"+supplyHtmlEscape(String(supplyProbeRaw.c_str()))+"</pre>";
+    }
+    page+="</details>";
   }
   page+="<h3><span data-ru='Интерфейсы USB'>USB interfaces</span></h3><pre>";
   if(printerReady)for(const auto& i:supplyInterfaces){char b[110];snprintf(b,sizeof(b),"IF %u alt %u class %02X/%02X/%02X OUT %02X (%u) IN %02X (%u)\n",i.number,i.alt,i.cls,i.sub,i.proto,i.out,i.outMps,i.in,i.inMps);page+=b;}
@@ -2168,8 +2268,21 @@ void handleSupplyApi(){
   bool valid=supplyCacheValid();
   String j="{\"status\":\""+jsonEscape(valid?supplyResult:String("Not queried"))+"\",\"source\":\""+jsonEscape(valid?String(supplySnapshot.source.c_str()):String(""))+"\",\"levels\":[";
   bool first=true;
-  if(valid)for(const auto& l:supplySnapshot.levels){if(!first)j+=",";first=false;j+=String("{\"name\":\"")+l.name+"\",\"percent\":"+(l.percent<0?String("null"):String(l.percent))+",\"pagesRemaining\":"+(l.pages<0?String("null"):String(l.pages))+"}";}
-  j+=String("],\"partial\":")+(valid&&supplySnapshot.partial?"true":"false")+",\"raw\":\""+jsonEscape(valid?String(supplyRaw.c_str()):String(""))+"\"}";
+  if(valid)for(const auto& l:supplySnapshot.levels){
+    if(!first)j+=",";first=false;
+    j+=String("{\"name\":\"")+l.name+"\",\"percent\":"+(l.percent<0?String("null"):String(l.percent))+",\"pagesRemaining\":"+(l.pages<0?String("null"):String(l.pages));
+    const auto* c=supplyVid==0x03f0?hpSupplyCache.find(l.name):nullptr;
+    if(c){
+      j+=String(",\"percentStale\":")+(c->percent.stale?"true":"false")+",\"pagesStale\":"+(c->pages.stale?"true":"false");
+      j+=String(",\"percentAgeSeconds\":")+(c->percent.value<0?String("null"):String((millis()-c->percent.readAt)/1000));
+      j+=String(",\"pagesAgeSeconds\":")+(c->pages.value<0?String("null"):String((millis()-c->pages.readAt)/1000));
+    }
+    j+="}";
+  }
+  j+=String("],\"partial\":")+(valid&&supplySnapshot.partial?"true":"false")+",\"raw\":\""+jsonEscape(valid?String(supplyRaw.c_str()):String(""))+"\"";
+  if(printerReady&&supplyProbeGeneration==supplyGeneration&&supplyProbeLabel.length())
+    j+=",\"probe\":{\"label\":\""+jsonEscape(supplyProbeLabel)+"\",\"httpStatus\":"+String(supplydiag::httpStatus(supplyProbeRaw))+",\"raw\":\""+jsonEscape(String(supplyProbeRaw.c_str()))+"\"}";
+  j+="}";
   configServer.send(200,"application/json; charset=utf-8",j);
 }
 
@@ -2276,6 +2389,7 @@ void webPortalBegin() {
   configServer.on("/printer-pjl", HTTP_POST, handleManualPjlStatus);
   configServer.on("/supplies", HTTP_GET, handleSupplyStatus);
   configServer.on("/supplies-refresh", HTTP_POST, handleSupplyRefresh);
+  configServer.on("/supplies-probe", HTTP_POST, handleSupplyProbe);
   configServer.on("/api/supplies", HTTP_GET, handleSupplyApi);
   configServer.on("/description.xml", HTTP_GET, handleDescriptionXml);
   configServer.on("/portal-password", HTTP_POST, handleSetPortalPassword);

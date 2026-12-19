@@ -7,13 +7,13 @@
       "commit": "d514fc3beae85dd4c2b19781b93faa47bd6e996f"
     }
   },
-  "scope": "CH375B mode 3 default; previous modes preserved",
-  "hardware_tested": true,
-  "version": "V0.2.12",
-  "maintenance": "fast-bus3-source-release",
+  "scope": "HP SSP-first manual supplies, optional EWS debug, USB disconnect confirmation, CH375 mode 3",
+  "hardware_tested": false,
+  "version": "V0.2.16",
+  "maintenance": "production-source",
   "firmware_binaries_included": false,
   "latest_firmware_build_verified": false,
-  "verification": "Host timing/transport simulation and regression tests passed; WARMW00D reported successful Arduino build/upload, color PDF USB transfer (70.23 s) and three complete CMYK level reads (393\u2013394 ms) on one printer. No independent Arduino target build or binary included; other hardware unverified.",
+  "verification": "WARMW00D hardware-tested V0.2.15 SSP readings: four percentages and four page estimates in 524\u2013531 ms on printer firmware 20140702. This release adds optional logging and disconnect confirmation; host tests only for new changes. No independent Arduino target build or binary. Canon hardware unverified. Host parser, simulated USB bus modes 0\u20133, EWS and disconnect tests, IPP/raster tests (ASan/UBSan, leak detection unavailable in runner) and Ghostscript passed.",
   "host_tests_passed": true,
   "build_verified": false
 }
