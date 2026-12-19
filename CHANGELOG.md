@@ -1,3 +1,8 @@
+# V0.2.1 (experimental)
+
+- Replace automatic PJL bulk queries with USB Printer Class GET_PORT_STATUS via CH375 EP0; manual PJL diagnostic in portal.
+- Physical testing pending.
+
 # V0.2.0 (experimental)
 
 - Port AirPrint from S3: URF W8/SRGB24, Bonjour universal subtype, PCL5 RGB/mono, profile settings, PDF-to-URF PC test tool.
