@@ -1,3 +1,9 @@
+## V0.2.3 (experimental)
+- USB device ID, read-only SNMP discovery and IPP identity.
+- Buffered IPP socket reads, identical RGB row fast path and profiling.
+- Opt-in CH375_FAST_BUS=2 burst writing; proven mode 1 default.
+- Source/host validation only; device and Windows testing pending.
+
 ## V0.2.2 (experimental)
 - Enable CH375_FAST_BUS by default; retain existing bus timing.
 - Adaptive PCL Mode 2/3 color raster and USB/IPP transfer statistics.

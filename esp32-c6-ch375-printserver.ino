@@ -1,5 +1,5 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (V0.2.2) — WiFi принт-сервер:
+//  esp32-c6-ch375-printserver.ino  (V0.2.3) — WiFi принт-сервер:
 //  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
 //  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
 //  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
@@ -43,6 +43,7 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include "MobilePrint.h"
+#include "PrinterDiscovery.h"
 #include "esp_wifi.h"
 #include "esp_eap_client.h"
 
@@ -77,14 +78,16 @@ mobileprint::Server mobileIpp(mobileWrite, mobileReady, mobileFlush, mobileActiv
 #define CH375_INT_PIN 20
 
 // Experimental faster parallel bus (register writes instead of digitalWrite).
-// Off by default: enable it only after checking the [USB] profile line printed
-// after each job, and keep it off if transfers become unreliable.
+// Mode 1 is the proven default. Mode 2 enables experimental burst writing.
 #ifndef CH375_FAST_BUS
 #define CH375_FAST_BUS 1
 #endif
 #if CH375_FAST_BUS
 #include "soc/gpio_reg.h"
 #include "soc/soc.h"
+#if CH375_FAST_BUS == 2
+#include "esp_cpu.h"
+#endif
 #define CH375_BUS_DELAY_US 1
 #else
 #define CH375_BUS_DELAY_US 3
@@ -488,9 +491,27 @@ bool ch375GetStringDescriptor(uint8_t index, char *out, size_t outSize) {
 void ch375WrUsbData(const uint8_t *buf, uint8_t len) {
   ch375SendCommand(CH375_CMD_WR_USB_DATA7);
   ch375SendData(len);
-  for (uint8_t i = 0; i < len; i++) {
-    ch375SendData(buf[i]);
+#if CH375_FAST_BUS == 2
+  // A0 is already DATA after sending the length. Keep the 1.5 us command
+  // interval in the generic path; for data bytes use conservative burst
+  // timing (>=0.25 us setup, >=0.25 us WR low, >=1 us after WR high).
+  const uint32_t mhz=getCpuFrequencyMhz();
+  const uint32_t quarter=(mhz+3)/4;
+  for(uint8_t i=0;i<len;++i) {
+    ch375BusWrite(buf[i]);
+    uint32_t t=esp_cpu_get_cycle_count();
+    while(uint32_t(esp_cpu_get_cycle_count()-t)<quarter) {}
+    ch375PinWrite(CH375_WR_PIN,false);
+    t=esp_cpu_get_cycle_count();
+    while(uint32_t(esp_cpu_get_cycle_count()-t)<quarter) {}
+    ch375PinWrite(CH375_WR_PIN,true);
+    t=esp_cpu_get_cycle_count();
+    while(uint32_t(esp_cpu_get_cycle_count()-t)<mhz) {}
   }
+  delayMicroseconds(2);
+#else
+  for (uint8_t i = 0; i < len; i++) ch375SendData(buf[i]);
+#endif
 }
 
 void ch375ToggleHostEndpoint(uint8_t setEndpointCommand, bool tog) {
@@ -624,6 +645,8 @@ WiFiServer rawServer(RAW_PORT);
 WiFiServer lprServer(LPR_PORT);
 WebServer configServer(80);
 WiFiUDP ssdpUdp;
+WiFiUDP discoveryUdp;
+String printerDeviceId;
 Preferences prefs;
 bool airprintEnabled = true;
 String mobileProfile = "auto", mobileDuplex = "auto";
@@ -754,6 +777,28 @@ bool findBulkInEndpoint(const USBConfigurationDescriptorFull &cfg, uint8_t *epIn
   return false;
 }
 
+// USB Printer Class GET_DEVICE_ID, configuration index 0.
+String ch375ReadPrinterDeviceId(uint8_t interfaceNum,uint8_t alternate,uint8_t mps) {
+  if(mps!=8&&mps!=16&&mps!=32&&mps!=64)return "";
+  uint8_t raw[1024];
+  const uint8_t setup[8]={0xA1,0,0,0,alternate,interfaceNum,0,4};
+  ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7,false);
+  ch375WrUsbData(setup,sizeof(setup));
+  if(!ch375IssueToken(0,USB_PID_SETUP,500))return "";
+  size_t got=0;bool toggle=true;
+  while(got<sizeof(raw)) {
+    ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP6,toggle);
+    if(!ch375IssueToken(0,USB_PID_IN,500))return "";
+    uint8_t packet=ch375RdUsbDataInto(raw+got,uint8_t(std::min<size_t>(64,sizeof(raw)-got)));
+    got+=packet;toggle=!toggle;
+    if(packet<mps)break;
+  }
+  ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7,true);
+  ch375WrUsbData(nullptr,0);
+  if(!ch375IssueToken(0,USB_PID_OUT,500))return "";
+  return String(printerdiscovery::deviceId(raw,got).c_str());
+}
+
 bool initPrinter(bool verbose = true) {
   USBDeviceDescriptor devDesc;
   if (verbose) Serial.println("[USB] Сброс шины и ожидание подключения устройства...");
@@ -801,6 +846,9 @@ bool initPrinter(bool verbose = true) {
 
   printerInterfaceNumber = cfgDesc.interface.bInterfaceNumber;
   printerInterfaceClass = cfgDesc.interface.bInterfaceClass;
+  printerDeviceId = "";
+  if(printerInterfaceClass==7) printerDeviceId=ch375ReadPrinterDeviceId(printerInterfaceNumber,cfgDesc.interface.bAlternateSetting,devDesc.bMaxPacketSize);
+  Serial.printf("[USB] IEEE1284 Device ID: %s\n",printerDeviceId.c_str());
   if (!findBulkOutEndpoint(cfgDesc, &printerOutEndpoint, &printerOutMaxPacket)) {
     if (verbose) Serial.println("[USB] Не найден bulk OUT эндпоинт.");
     return false;
@@ -827,7 +875,7 @@ void markPrinterDisconnected() {
   usbPortStatus = -1;
   printerStatusDisplay = "";
   printerStatusOnline = false;
-  printerManufacturer = ""; printerModel = ""; printerSerial = ""; printerUsbAddress = 0;
+  printerManufacturer = ""; printerModel = ""; printerSerial = ""; printerDeviceId = ""; printerUsbAddress = 0;
   recomputeIdleLedState();
 }
 
@@ -1760,6 +1808,25 @@ void handleSave() {
   ESP.restart();
 }
 
+// SNMP discovery only on trusted station LAN, no SET or printer I/O.
+void pollPrinterDiscovery() {
+  if(WiFi.status()!=WL_CONNECTED) return;
+  int n=discoveryUdp.parsePacket();
+  if(n<=0) return;
+  if(n>1472) { discoveryUdp.flush(); return; }
+  uint8_t packet[1472];
+  int got=discoveryUdp.read(packet,n);
+  if(got!=n) return;
+  auto reply=printerdiscovery::respond(packet,size_t(got),{
+    printerModel.c_str(), printerSerial.c_str(), printerDeviceId.c_str(),
+    printerReady, mobileIpp.busy(), usbPortStatus
+  });
+  if(!reply.empty()) {
+    discoveryUdp.beginPacket(discoveryUdp.remoteIP(),discoveryUdp.remotePort());
+    discoveryUdp.write(reply.data(),reply.size());discoveryUdp.endPacket();
+  }
+}
+
 void refreshMobilePrintProfile() {
   if (mobileIpp.busy() || jobInProgress) return;
   String model = printerModel; model.toLowerCase();
@@ -1768,7 +1835,7 @@ void refreshMobilePrintProfile() {
   bool duplex = mobileDuplex == "on" || (mobileDuplex == "auto" &&
     (model.indexOf("p2015") >= 0 || model.indexOf("cp2025dn") >= 0 || model.indexOf("cp2025d") >= 0));
   const char *name = color ? "HP Color LaserJet CP2025 ESP32" : "HP LaserJet ESP32";
-  mobileIpp.configure(airprintEnabled, color, duplex, name);
+  mobileIpp.configure(airprintEnabled, color, duplex, printerModel.length() ? printerModel.c_str() : name, printerDeviceId.c_str());
 }
 
 void handleAirPrintSettings() {
@@ -1795,7 +1862,9 @@ void handleAirPrintSettings() {
   }
   page += "</select></label><button>Save / Сохранить</button></form>"
     "<h2>Printer diagnostics / Диагностика</h2><p>USB status is polled automatically. PJL can wake the printer.</p>"
-    "<form action='/printer-pjl' method='POST'><button>PJL status / Опросить PJL</button></form></html>";
+    "<form action='/printer-pjl' method='POST'><button>PJL status / Опросить PJL</button></form>";
+  String id=printerDeviceId; id.replace("&","&amp;"); id.replace("<","&lt;"); id.replace(">","&gt;");
+  page += "<h3>IEEE 1284 Device ID</h3><pre style='white-space:pre-wrap;overflow-wrap:anywhere'>" + (id.length()?id:String("Unavailable / Нет данных")) + "</pre></html>";
   configServer.send(200, "text/html; charset=utf-8", page);
 }
 
@@ -1839,6 +1908,7 @@ void handleApiStatus() {
   json += "\"manufacturer\":\"" + jsonEscape(printerManufacturer) + "\",";
   json += "\"model\":\"" + jsonEscape(printerModel) + "\",";
   json += "\"serial\":\"" + jsonEscape(printerSerial) + "\",";
+  json += "\"deviceId\":\"" + jsonEscape(printerDeviceId) + "\",";
   json += "\"usbAddress\":" + String(printerUsbAddress) + ",";
   snprintf(hexBuf, sizeof(hexBuf), "0x%X", printerOutEndpoint);
   json += "\"bulkOut\":\"" + String(printerReady ? hexBuf : "") + "\",";
@@ -1939,6 +2009,7 @@ void startNetworkServices() {
   }
   webPortalBegin();
   ssdpBegin();
+  discoveryUdp.stop(); discoveryUdp.begin(161);
   rawServer.begin();   // no-op when already listening
   lprServer.begin();
   mobileIpp.begin();
@@ -2278,7 +2349,7 @@ void setup() {
 
 #if CH375_FAST_BUS
   ch375FastBusInit();
-  Serial.println("[USB] Экспериментальная быстрая шина CH375 (CH375_FAST_BUS=1).");
+  Serial.printf("[USB] CH375_FAST_BUS=%d\n",CH375_FAST_BUS);
 #endif
   makeApPassword();
   Serial.printf("[AP] Пароль точки доступа настройки \"%s\": %s\n", AP_SSID, apPassword.c_str());
@@ -2344,6 +2415,7 @@ void loop() {
   pollPrinterStatus();
   refreshMobilePrintProfile();
     mobileIpp.poll();
+  pollPrinterDiscovery();
   configServer.handleClient();
   ssdpLoop();
   servePrintClients();
