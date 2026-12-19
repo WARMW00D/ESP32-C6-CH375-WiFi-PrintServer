@@ -1,8 +1,10 @@
 # ESP32-C6-CH375-PrintServer
 
+> **Тихая диагностика:** фоновый USB GET_PORT_STATUS вместо PJL. Ручной опрос PJL в разделе AirPrint/IPP. [Проверка](AIRPRINT_TEST.md#quiet-usb-status--тихая-проверка-состояния).
+
 [🇬🇧 English](README.md) | 🇷🇺 Русский
 
-## Статус — V0.2.0 (тест)
+## Статус — V0.2.1 (тест)
 
 Экспериментальный перенос AirPrint с ESP32-S3: URF RGB/ч/б, Bonjour, PCL 5 Color и настройки профиля CP2025. S3 1.3.0 проверена на реальном CP2025; C6 ещё нет. [Инструкция для ПК](AIRPRINT_TEST.md).
 
