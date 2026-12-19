@@ -7,13 +7,13 @@
       "commit": "d514fc3beae85dd4c2b19781b93faa47bd6e996f"
     }
   },
-  "scope": "USB interface inventory and on-demand HP EWS XML / Canon IVEC supplies diagnostics; existing IPP/RAW/LPR",
-  "hardware_tested": false,
-  "version": "V0.2.11",
-  "maintenance": "production-source",
+  "scope": "CH375B mode 3 default; previous modes preserved",
+  "hardware_tested": true,
+  "version": "V0.2.12",
+  "maintenance": "fast-bus3-source-release",
   "firmware_binaries_included": false,
   "latest_firmware_build_verified": false,
-  "verification": "Previous S3 1.3.12 hardware report confirmed four HP EWS levels and four page estimates, with partial XML. Current source: host parser and simulated EWS tests, Arduino target build and hardware regression pending; CH375B EWS and Canon hardware unverified.",
+  "verification": "Host timing/transport simulation and regression tests passed; WARMW00D reported successful Arduino build/upload, color PDF USB transfer (70.23 s) and three complete CMYK level reads (393\u2013394 ms) on one printer. No independent Arduino target build or binary included; other hardware unverified.",
   "host_tests_passed": true,
   "build_verified": false
 }

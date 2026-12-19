@@ -1,3 +1,9 @@
+## V0.2.12
+
+- Default to hardware-tested CH375_FAST_BUS=3, with faster read/write strobes and command-specific response waits. Modes 0–2 remain available.
+- Reported color PDF transfer: 70.23 s versus 73.82 s in mode 2; CH375 write time: 332 versus 358 µs/packet. Three supplies reads returned all four levels in 393–394 ms.
+- Add host GPIO transport tests and benchmark instructions.
+
 ## V0.2.11
 
 - USB supplies diagnostics (HP EWS / Canon IVEC), CMYK bars, portal language integration and bounded idle wait. CH375B/Canon hardware verification pending.

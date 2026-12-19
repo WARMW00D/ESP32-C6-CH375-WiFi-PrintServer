@@ -4,7 +4,9 @@
 
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
-## Status — V0.2.11
+## Status — V0.2.12
+
+[Mode 3 benchmark and compatibility checks](FAST_BUS_TEST.md).
 
 Color and monochrome IPP/AirPrint raster printing on a USB printer, quiet status, and Windows IPP printing have been tested by WARMW00D on earlier test builds. Adaptive lossless PCL Mode 2/3, real USB identity and fast CH375 parallel burst writing are included. Current source release; no binary build is claimed. [PC testing instructions](AIRPRINT_TEST.md).
 
@@ -148,7 +150,7 @@ Automatic OEM-driver selection is not guaranteed. The Microsoft IPP driver insta
 
 `PRINTSERVER_DEBUG` defaults to `0` in the sketch. Set it to `1` for verbose IPP status requests, SNMP OID traces, SSDP traffic and detailed timing/profile output. Startup, errors and job summaries remain visible by default. See [AIRPRINT_TEST.md](AIRPRINT_TEST.md).
 
-**CH375 parallel bus:** `CH375_FAST_BUS=2` is the tested default; use `1` (previous fast bus) or `0` (conservative GPIO) if the wiring requires it. In a physical color laser printer test, mode 2 reduced CH375 packet write time from ~879 µs to ~358 µs.
+**CH375 parallel bus:** `CH375_FAST_BUS=3` is the default. Modes 2, 1 (previous fast bus) and 0 (conservative GPIO) remain available for compatibility. In a hardware test, mode 3 reduced CH375 packet write time from 358 to 332 µs and the same color PDF transfer from 73.82 to 70.23 s. Three manual supplies reads returned all four levels in 393–394 ms. These are sample measurements, not guaranteed performance.
 
 ## Features
 

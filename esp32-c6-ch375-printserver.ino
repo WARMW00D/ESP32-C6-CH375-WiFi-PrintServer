@@ -1,5 +1,5 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (V0.2.11) — WiFi принт-сервер:
+//  esp32-c6-ch375-printserver.ino  (V0.2.12) — WiFi принт-сервер:
 //  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
 //  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
 //  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
@@ -84,16 +84,23 @@ mobileprint::Server mobileIpp(mobileWrite, mobileReady, mobileFlush, mobileActiv
 #define CH375_A0_PIN 21
 #define CH375_INT_PIN 20
 
-// Experimental faster parallel bus (register writes instead of digitalWrite).
-// Mode 2 is the default tested on CP2025. Use mode 1 or 0 if necessary.
+// Parallel-bus speed modes: 0/1/2 = previous implementations;
+// 3 = faster CH375B timings (default, hardware-tested).
+// Switch back to 2, 1 or 0 if necessary for a particular module or wiring.
 #ifndef CH375_FAST_BUS
-#define CH375_FAST_BUS 2
+#define CH375_FAST_BUS 3
+#endif
+#if CH375_FAST_BUS < 0 || CH375_FAST_BUS > 3
+#error Invalid CH375_FAST_BUS (expected 0..3)
 #endif
 #if CH375_FAST_BUS
 #include "soc/gpio_reg.h"
 #include "soc/soc.h"
-#if CH375_FAST_BUS == 2
+#if CH375_FAST_BUS >= 2
 #include "esp_cpu.h"
+#endif
+#if CH375_FAST_BUS == 3
+#include "Ch375FastTiming.h"
 #endif
 #define CH375_BUS_DELAY_US 1
 #else
@@ -279,9 +286,21 @@ void ch375BusWrite(uint8_t value) {
 }
 uint8_t ch375BusRead() {
   const uint32_t in = REG_READ(GPIO_IN_REG);
+#if CH375_FAST_BUS == 3
+  // Pin assignments are compile-time constants; no loop or pin-table reads.
+  return uint8_t((((in >> CH375_D0_PIN) & 1u) << 0)
+      | (((in >> CH375_D1_PIN) & 1u) << 1)
+      | (((in >> CH375_D2_PIN) & 1u) << 2)
+      | (((in >> CH375_D3_PIN) & 1u) << 3)
+      | (((in >> CH375_D4_PIN) & 1u) << 4)
+      | (((in >> CH375_D5_PIN) & 1u) << 5)
+      | (((in >> CH375_D6_PIN) & 1u) << 6)
+      | (((in >> CH375_D7_PIN) & 1u) << 7));
+#else
   uint8_t value = 0;
   for (uint8_t i = 0; i < 8; i++) if ((in >> CH375_D_PINS[i]) & 1) value |= (1 << i);
   return value;
+#endif
 }
 #else
 inline void ch375PinWrite(uint8_t pin, bool high) { digitalWrite(pin, high ? HIGH : LOW); }
@@ -295,9 +314,20 @@ uint8_t ch375BusRead() {
 }
 #endif
 
+#if CH375_FAST_BUS == 3
+#include "Ch375FastBus.h"
+#endif
+
 // Datasheet minimums are tens of nanoseconds (TAS/TIH/TAH 5 ns, TWW/TRW
 // 60 ns); CH375_BUS_DELAY_US keeps a wide margin for long jumper wires.
 void ch375WriteByte(uint8_t value, bool isCommand) {
+#if CH375_FAST_BUS == 3
+  const auto timing=ch375fast::timing(getCpuFrequencyMhz());
+  ch375PinWrite(CH375_A0_PIN, isCommand);
+  ch375BusSetOutput();
+  if(isCommand)ch375WaitCycles(timing.commandGap); // also protect data -> command transitions
+  ch375FastWritePulse(value,timing,isCommand?timing.commandGap:timing.dataGap);
+#else
   ch375PinWrite(CH375_A0_PIN, isCommand);
   delayMicroseconds(CH375_BUS_DELAY_US); // TAS
   ch375BusSetOutput();
@@ -307,9 +337,17 @@ void ch375WriteByte(uint8_t value, bool isCommand) {
   delayMicroseconds(CH375_BUS_DELAY_US); // TWW
   ch375PinWrite(CH375_WR_PIN, true);
   delayMicroseconds(CH375_BUS_DELAY_US); // TIH/TAH
+#endif
 }
 
 uint8_t ch375ReadByte(bool isCommand) {
+#if CH375_FAST_BUS == 3
+  const auto timing=ch375fast::timing(getCpuFrequencyMhz());
+  ch375PinWrite(CH375_A0_PIN,isCommand);
+  ch375BusSetInput();
+  ch375WaitCycles(timing.setup);
+  return ch375FastReadPulse(timing);
+#else
   ch375PinWrite(CH375_A0_PIN, isCommand);
   delayMicroseconds(CH375_BUS_DELAY_US); // TAS
   ch375BusSetInput();
@@ -319,6 +357,7 @@ uint8_t ch375ReadByte(bool isCommand) {
   ch375PinWrite(CH375_RD_PIN, true);
   delayMicroseconds(CH375_BUS_DELAY_US); // TAH
   return value;
+#endif
 }
 
 void ch375SendCommand(uint8_t b) { ch375WriteByte(b, true); }
@@ -375,7 +414,12 @@ bool ch375WaitInterrupt(uint8_t &status, uint32_t timeoutMs = 3000) {
     yield();
   }
   ch375SendCommand(CH375_CMD_GET_STATUS);
+#if CH375_FAST_BUS == 3
+  delayMicroseconds(ch375fast::shortResponseUs);
+  status = ch375ReadByte(false);
+#else
   status = ch375Receive();
+#endif
   return true;
 }
 
@@ -391,11 +435,23 @@ bool ch375GetDescriptor(uint8_t descriptorType) {
 // length (descriptors and bulk IN replies both use this).
 uint8_t ch375RdUsbDataInto(uint8_t *buf, uint8_t maxLen) {
   ch375SendCommand(CH375_CMD_RD_USB_DATA);
+#if CH375_FAST_BUS == 3
+  delayMicroseconds(ch375fast::shortResponseUs);
+  uint8_t len = ch375ReadByte(false);
+  if(len>64){Serial.printf("[USB] Invalid CH375 IN length: %u; try FAST_BUS=2\n",unsigned(len));return 0;}
+  // A0=DATA and bus direction=INPUT are already set by reading the length.
+  const auto timing=ch375fast::timing(getCpuFrequencyMhz());
+  for(uint8_t j=0;j<len;++j){
+    const uint8_t data=ch375FastReadPulse(timing);
+    if(j<maxLen)buf[j]=data;
+  }
+#else
   uint8_t len = ch375Receive();
   for (uint8_t i = 0; i < len; i++) {
     uint8_t data = ch375ReadByte(false);
     if (i < maxLen) buf[i] = data;
   }
+#endif
   return len > maxLen ? maxLen : len;
 }
 
@@ -498,7 +554,12 @@ bool ch375GetStringDescriptor(uint8_t index, char *out, size_t outSize) {
 void ch375WrUsbData(const uint8_t *buf, uint8_t len) {
   ch375SendCommand(CH375_CMD_WR_USB_DATA7);
   ch375SendData(len);
-#if CH375_FAST_BUS == 2
+#if CH375_FAST_BUS == 3
+  // A0=DATA and bus direction=OUTPUT were established by the length byte.
+  const auto timing=ch375fast::timing(getCpuFrequencyMhz());
+  for(uint8_t j=0;j<len;++j)ch375FastWritePulse(buf[j],timing,timing.dataGap);
+  delayMicroseconds(2); // finish data -> command turnaround conservatively
+#elif CH375_FAST_BUS == 2
   // A0 is already DATA after sending the length. Keep the 1.5 us command
   // interval in the generic path; for data bytes use conservative burst
   // timing (>=0.25 us setup, >=0.25 us WR low, >=1 us after WR high).
@@ -524,7 +585,11 @@ void ch375WrUsbData(const uint8_t *buf, uint8_t len) {
 void ch375ToggleHostEndpoint(uint8_t setEndpointCommand, bool tog) {
   ch375SendCommand(setEndpointCommand);
   ch375SendData(tog ? 0xC0 : 0x80);
+#if CH375_FAST_BUS == 3
+  delayMicroseconds(ch375fast::endpointDelayUs); // TE3 max 4 us, 6 us margin
+#else
   delayMicroseconds(10); // TE3 по даташиту: 2-4мкс максимум, запас x2-5
+#endif
 }
 
 bool ch375IssueToken(uint8_t targetEndpoint, uint8_t pid, uint32_t waitMs = 20000) {
@@ -2587,6 +2652,9 @@ void setup() {
 #if CH375_FAST_BUS
   ch375FastBusInit();
   Serial.printf("[USB] CH375_FAST_BUS=%d\n",CH375_FAST_BUS);
+#if CH375_FAST_BUS == 3
+  Serial.printf("[USB] Mode 3 timing: CPU=%u MHz, setup=%u ns, pulse=%u ns, data gap=%u ns, cmd gap=%u ns\n",unsigned(getCpuFrequencyMhz()),unsigned(ch375fast::setupNs),unsigned(ch375fast::pulseNs),unsigned(ch375fast::dataGapNs),unsigned(ch375fast::commandGapNs));
+#endif
 #endif
   makeApPassword();
   Serial.printf("[AP] Пароль точки доступа настройки \"%s\": %s\n", AP_SSID, apPassword.c_str());
