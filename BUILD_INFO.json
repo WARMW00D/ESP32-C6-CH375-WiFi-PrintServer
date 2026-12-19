@@ -1,5 +1,4 @@
 {
-  "base_commit": "716e03b1fa29cbfd54bd899eb9eece762b848d1e",
   "arduino_core": "3.3.12",
   "fqbn": "esp32:esp32:esp32c6:CDCOnBoot=cdc,PartitionScheme=no_ota",
   "libraries": {
@@ -8,17 +7,11 @@
       "commit": "d514fc3beae85dd4c2b19781b93faa47bd6e996f"
     }
   },
-  "scope": "Experimental IPP / A4 portrait / 600 dpi default (300 supported) / monochrome / simplex or HP P2015d duplex / one copy",
+  "scope": "Experimental IPP AirPrint URF and PWG -> PCL 5 RGB/mono / A4 300/600 dpi / CH375 USB bridge / one copy",
   "hardware_tested": false,
-  "source_sha256": {
-    "esp32-c6-ch375-printserver.ino": "aea56a8165363afa374bdd8ebc7f0c98e611943e86a9002ad88071b507fc95a5",
-    "PwgRaster.h": "8e30c9893bd33d13a4ae6b59b7a6b638b85d9f8f4f0ba165ace1f6e29d58ac5c",
-    "IppCodec.h": "dfacb6fc6ad64b9e859b24c90d00596983ad64e33ebf449689ad48fc2f7ea53d",
-    "MobilePrint.h": "397b77c99ff3cafcc142930834a86e6d42c0968eb373eb85eee86daa91881be1"
-  },
-  "version": "V0.1.12",
-  "maintenance": "bug-fixes-only",
+  "version": "V0.2.0",
+  "maintenance": "experimental-test-branch",
   "firmware_binaries_included": false,
   "latest_firmware_build_verified": false,
-  "verification": "Host tests (ASan/UBSan) incl. CUPS fixture; PCL output bit-identical to V0.1.7 on CUPS and Ghostscript pages; V0.1.9 sketch compiled clean with arduino-cli 1.6.0 (esp32 core 3.3.12) for esp32c6, not flashed to hardware."
+  "verification": "Shared decoder and IPP host tests passed (ASan/UBSan); two real PDF-derived URF files processed. S3 parent tested physically; C6 firmware build and hardware pending."
 }
