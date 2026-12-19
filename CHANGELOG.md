@@ -2,6 +2,7 @@
 - Promote tested AirPrint/IPP, USB identity, SNMP discovery and adaptive RGB compression to main.
 - CH375_FAST_BUS=2 by default; keep 0/1 compatibility modes.
 - PRINTSERVER_DEBUG=0 by default; opt-in full trace.
+- Fix PPM port-count ASN.1 type; Windows receives the real IEEE1284 identity and RAW 9100 (confirmed on S3 using the shared implementation). Automatic OEM driver selection remains unresolved.
 - English test PDF and Windows IPP / manual HP CP202X PS RAW setup in both READMEs.
 - Earlier C6 test builds hardware-tested by WARMW00D; release-specific target build pending.
 
