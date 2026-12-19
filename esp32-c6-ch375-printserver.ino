@@ -50,6 +50,7 @@
 #include "PrinterDiscovery.h"
 #include "SupplyDiag.h"
 #include "PortalLocale.h"
+#include "FirmwareVersion.h"
 #include "esp_wifi.h"
 #include "esp_eap_client.h"
 
@@ -1565,6 +1566,7 @@ button.wide{margin-top:10px;width:100%;padding:10px;background:#3b82f6;color:#ff
   <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a></div>
   <ol id="l_androidSteps"></ol>
 </div>
+<div class="foot">ESP32-C6 Print Server · )HTML" PRINTSERVER_VERSION R"HTML(</div>
 <script>
 const dict = {
   en: {
