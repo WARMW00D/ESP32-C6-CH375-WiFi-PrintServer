@@ -197,6 +197,8 @@ Automatic OEM-driver selection is not guaranteed. The Microsoft IPP driver insta
 | ![Assembled device, bottom view](esp32-c6-ch375b-printserver-device-2.png) | |
 | Assembled device, bottom view | |
 
+*Portal preview reconstructed from the firmware UI with example device data.*
+
 > **Important — GPIO12/GPIO13 are off-limits.** On the ESP32-C6, these
 > two pins are fixed at the silicon level to the native USB Serial/JTAG
 > controller (D-/D+), even though most board pinout diagrams don't mark
