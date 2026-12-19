@@ -1,3 +1,9 @@
+# V0.2.0 (experimental)
+
+- Port AirPrint from S3: URF W8/SRGB24, Bonjour universal subtype, PCL5 RGB/mono, profile settings, PDF-to-URF PC test tool.
+- Avoid deleting absent mDNS service on startup. CP2025 PJL 10003/10023 are normal working states.
+- Shared host tests passed; CH375 firmware build and hardware tests pending. No BLE.
+
 # V0.1.12
 
 Fixes:
