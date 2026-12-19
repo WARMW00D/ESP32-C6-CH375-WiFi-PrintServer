@@ -1,4 +1,3 @@
-esp32-c6-ch375-printserver — 0.2.7
-Source release / Исходники.
-Build and testing: README.md, LOCAL_TEST_en.md, AIRPRINT_TEST.md, MULTILANG_TEST.md.
-Сборка и проверка: README_ru.md, LOCAL_TEST_ru.md.
+esp32-c6-ch375-printserver — 0.2.11
+Supplies diagnostics: SUPPLIES_TEST.md
+Сборка: README_ru.md / Build: README.md.

@@ -1,5 +1,5 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (V0.2.7) — WiFi принт-сервер:
+//  esp32-c6-ch375-printserver.ino  (V0.2.11) — WiFi принт-сервер:
 //  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
 //  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
 //  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
@@ -48,6 +48,8 @@
 #endif
 #include "MobilePrint.h"
 #include "PrinterDiscovery.h"
+#include "SupplyDiag.h"
+#include "PortalLocale.h"
 #include "esp_wifi.h"
 #include "esp_eap_client.h"
 
@@ -651,6 +653,19 @@ WebServer configServer(80);
 WiFiUDP ssdpUdp;
 WiFiUDP discoveryUdp;
 String printerDeviceId;
+std::vector<supplydiag::Interface> supplyInterfaces;
+supplydiag::Snapshot supplySnapshot;
+std::string supplyRaw;
+String supplyResult="Not queried";
+uint16_t supplyVid=0;
+uint32_t supplyUpdated=0;
+volatile uint32_t supplyGeneration=0;
+uint32_t supplyCacheGeneration=0;
+void handleSupplyStatus();
+void handleSupplyRefresh();
+void handleSupplyApi();
+bool ewsOutToggle=false,ewsInToggle=false;
+
 Preferences prefs;
 bool airprintEnabled = true;
 String mobileProfile = "auto", mobileDuplex = "auto", mobileLanguage = "auto";
@@ -803,6 +818,22 @@ String ch375ReadPrinterDeviceId(uint8_t interfaceNum,uint8_t alternate,uint8_t m
   return String(printerdiscovery::deviceId(raw,got).c_str());
 }
 
+// Read the entire configuration through EP0, not the CH375 fixed-size GET_DESCR buffer.
+size_t ch375ReadConfig(uint8_t* buf,uint16_t want,uint8_t mps) {
+  if(mps!=8&&mps!=16&&mps!=32&&mps!=64)return 0;
+  const uint8_t setup[8]={0x80,6,0,2,0,0,uint8_t(want),uint8_t(want>>8)};
+  ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7,false);ch375WrUsbData(setup,8);
+  if(!ch375IssueToken(0,USB_PID_SETUP,500))return 0;
+  size_t got=0;bool toggle=true;
+  while(got<want){
+    ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP6,toggle);
+    if(!ch375IssueToken(0,USB_PID_IN,500))return 0;
+    uint8_t n=ch375RdUsbDataInto(buf+got,uint8_t(std::min<size_t>(64,want-got)));
+    got+=n;toggle=!toggle;if(n<mps)break;
+  }
+  ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7,true);ch375WrUsbData(nullptr,0);
+  return ch375IssueToken(0,USB_PID_OUT,500)?got:0;
+}
 bool initPrinter(bool verbose = true) {
   USBDeviceDescriptor devDesc;
   if (verbose) Serial.println("[USB] Сброс шины и ожидание подключения устройства...");
@@ -834,23 +865,42 @@ bool initPrinter(bool verbose = true) {
   Serial.printf("[USB] Строки устройства: LANGID=%04X MFG=\"%s\" PRD=\"%s\" SN=\"%s\"\n",
                 ch375UsbLangId, printerManufacturer.c_str(), printerModel.c_str(), printerSerial.c_str());
 
-  USBConfigurationDescriptorFull cfgDesc;
-  if (!ch375GetFullConfigurationDescriptor(&cfgDesc)) {
-    if (verbose) Serial.println("[USB] Не удалось прочитать Configuration Descriptor.");
-    return false;
+  ++supplyGeneration;supplyVid=devDesc.idVendor;
+  supplyInterfaces.clear();ewsOutToggle=ewsInToggle=false;
+  static uint8_t full[1024];
+  size_t got=ch375ReadConfig(full,9,devDesc.bMaxPacketSize);
+  if(got==9){
+    uint16_t total=uint16_t(full[2]|(full[3]<<8));
+    if(total>=9&&total<=sizeof(full)&&ch375ReadConfig(full,total,devDesc.bMaxPacketSize)==total)
+      supplyInterfaces=supplydiag::interfaces(full,total);
   }
-  Serial.printf("[USB] Интерфейс: класс=%02X подкласс=%02X протокол=%02X, эндпоинтов=%d\n",
-                cfgDesc.interface.bInterfaceClass, cfgDesc.interface.bInterfaceSubClass,
-                cfgDesc.interface.bInterfaceProtocol, cfgDesc.interface.bNumEndpoints);
-
-  if (!ch375SetConfiguration(cfgDesc.configuration.bConfigurationValue)) {
-    if (verbose) Serial.println("[USB] Не удалось выставить Configuration.");
-    return false;
+  for(const auto& i:supplyInterfaces) Serial.printf("[USB] Interface %u alt=%u class=%02X/%02X/%02X OUT=%02X IN=%02X\n",i.number,i.alt,i.cls,i.sub,i.proto,i.out,i.in);
+  const auto* selected=supplydiag::printer(supplyInterfaces);
+  USBConfigurationDescriptorFull cfgDesc={};
+  if(selected){
+    cfgDesc.configuration.bConfigurationValue=full[5];
+    cfgDesc.interface.bInterfaceNumber=selected->number;
+    cfgDesc.interface.bInterfaceClass=selected->cls;
+    cfgDesc.interface.bInterfaceSubClass=selected->sub;
+    cfgDesc.interface.bInterfaceProtocol=selected->proto;
+    cfgDesc.interface.bAlternateSetting=selected->alt;
+    cfgDesc.interface.bNumEndpoints=selected->in?2:1;
+    cfgDesc.endpoints[0].bEndpointAddress=selected->out;
+    cfgDesc.endpoints[0].bmAttributes=2;
+    cfgDesc.endpoints[0].wMaxPacketSize=selected->outMps;
+    if(selected->in){
+      cfgDesc.endpoints[1].bEndpointAddress=selected->in;
+      cfgDesc.endpoints[1].bmAttributes=2;
+      cfgDesc.endpoints[1].wMaxPacketSize=selected->inMps;
+    }
+  } else if(!ch375GetFullConfigurationDescriptor(&cfgDesc)){
+    Serial.println("[USB] Configuration descriptor unavailable");return false;
   }
-
-  printerInterfaceNumber = cfgDesc.interface.bInterfaceNumber;
-  printerInterfaceClass = cfgDesc.interface.bInterfaceClass;
-  printerDeviceId = "";
+  Serial.printf("[USB] Selected interface %u class=%02X/%02X/%02X\n",cfgDesc.interface.bInterfaceNumber,cfgDesc.interface.bInterfaceClass,cfgDesc.interface.bInterfaceSubClass,cfgDesc.interface.bInterfaceProtocol);
+  if(!ch375SetConfiguration(cfgDesc.configuration.bConfigurationValue))return false;
+  printerInterfaceNumber=cfgDesc.interface.bInterfaceNumber;
+  printerInterfaceClass=cfgDesc.interface.bInterfaceClass;
+  printerDeviceId="";
   if(printerInterfaceClass==7) printerDeviceId=ch375ReadPrinterDeviceId(printerInterfaceNumber,cfgDesc.interface.bAlternateSetting,devDesc.bMaxPacketSize);
   Serial.printf("[USB] IEEE1284 Device ID: %s\n",printerDeviceId.c_str());
   {
@@ -879,6 +929,7 @@ bool initPrinter(bool verbose = true) {
 }
 
 void markPrinterDisconnected() {
+  ++supplyGeneration;
   printerReady = false;
   printerHasInEndpoint = false;
   printerStatusCode = -1;
@@ -1445,6 +1496,7 @@ button.wide{margin-top:10px;width:100%;padding:10px;background:#3b82f6;color:#ff
 .instructions ol{padding-left:20px;font-size:.88rem;line-height:1.6}
 .instructions code{background:#0f172a;padding:1px 5px;border-radius:4px}
 .foot{color:#64748b;font-size:.78rem;margin-top:10px;text-align:center}
+.menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}
 </style></head><body>
 <header>
   <div>
@@ -1510,7 +1562,7 @@ button.wide{margin-top:10px;width:100%;padding:10px;background:#3b82f6;color:#ff
 
 <div class="card instructions">
   <h3>Android / iOS · IPP / AirPrint</h3>
-  <p><a href="/airprint" style="color:#8ed0ff">AirPrint / IPP · Settings / Настройки</a></p>
+  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a></div>
   <ol id="l_androidSteps"></ol>
 </div>
 <script>
@@ -1601,6 +1653,7 @@ function fillSteps(listEl, steps){
 
 function applyLang(){
   const d = dict[lang];
+  document.querySelectorAll("[data-ru]").forEach(function(e){if(!e.dataset.en)e.dataset.en=e.textContent;e.textContent=lang==="ru"?e.dataset.ru:e.dataset.en;});
   for (const key in d) {
     const el = document.getElementById('l_' + key);
     if (el && typeof d[key] === 'string') el.innerHTML = d[key];
@@ -1635,6 +1688,7 @@ function fmtUptime(s){
 function refresh(){
   fetch('/api/status').then(r=>r.json()).then(j=>{
     const d = dict[lang];
+  document.querySelectorAll("[data-ru]").forEach(function(e){if(!e.dataset.en)e.dataset.en=e.textContent;e.textContent=lang==="ru"?e.dataset.ru:e.dataset.en;});
     lastIp = j.ip; lastModel = j.model || lastModel;
     document.getElementById('subtitle').textContent = d.subtitle + ' · ' + j.ip;
 
@@ -1696,6 +1750,7 @@ button{margin-top:20px;width:100%;padding:12px;background:#3b82f6;color:#fff;
 small{color:#64748b}
 #langBtn{background:#7f1d1d;border:none;color:#fecaca;padding:7px 16px;
          border-radius:8px;cursor:pointer;font-weight:600}
+.menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}
 </style></head><body>
 <header>
   <h2>ESP32-C6 + CH375 Print Server</h2>
@@ -1721,7 +1776,7 @@ small{color:#64748b}
 </form>
 <div class="card instructions">
   <h3>Android / iOS · IPP / AirPrint</h3>
-  <p><a href="/airprint" style="color:#8ed0ff">AirPrint / IPP · Settings / Настройки</a></p>
+  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a></div>
   <ol id="l_androidSteps"></ol>
 </div>
 <script>
@@ -1738,6 +1793,7 @@ let lastScanCount = null;
 
 function applyLang(){
   const d = dict[lang];
+  document.querySelectorAll("[data-ru]").forEach(function(e){if(!e.dataset.en)e.dataset.en=e.textContent;e.textContent=lang==="ru"?e.dataset.ru:e.dataset.en;});
   document.getElementById('l_ssid').innerHTML = d.ssid + ' <small id="scanStatus"></small>';
   document.getElementById('l_scanOpt').textContent = d.scanOpt;
   document.getElementById('l_pass').textContent = d.pass;
@@ -1879,55 +1935,60 @@ void refreshMobilePrintProfile() {
 
 void handleAirPrintSettings() {
   if (!checkPortalAuth()) return;
-  String page = "<!doctype html><html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>AirPrint</title>"
-    "<style>body{background:#121820;color:#dfe8ef;font:16px system-ui;max-width:560px;margin:32px auto;padding:16px}a{color:#8ed0ff}label{display:block;margin:20px 0}select,button{padding:10px;font:inherit}</style>"
-    "<a href='/'>← Dashboard / Панель</a><h1>AirPrint / IPP</h1><form action='/airprint' method='POST'><label><input type='checkbox' name='air' value='1' ";
+  String page = "<!doctype html><html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>AirPrint / IPP</title>"
+    "<style>body{background:#121820;color:#dfe8ef;font:16px system-ui;max-width:560px;margin:32px auto;padding:16px}a{color:#8ed0ff}label{display:block;margin:20px 0}select,button{padding:10px;font:inherit}.menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}</style>"
+    "<a class='menu-btn' href='/'><span data-ru='← Панель'>← Dashboard</span></a><h1>AirPrint / IPP</h1><form action='/airprint' method='POST'><label><input type='checkbox' name='air' value='1' ";
   if (airprintEnabled) page += "checked";
-  page += "> AirPrint (URF / Bonjour)</label><label>Color mode / Цветность<br><select name='profile'>";
+  page += "> AirPrint (URF / Bonjour)</label><label><span data-ru='Цветность'>Color mode</span><br><select name='profile'>";
   for (const char* v : {"auto", "mono", "color"}) {
     page += "<option value='" + String(v) + "'";
     if (mobileProfile == v) page += " selected";
+    page += strcmp(v,"auto")==0 ? " data-ru='Авто'" : strcmp(v,"mono")==0 ? " data-ru='Чёрно-белый'" : " data-ru='Цветной'";
     page += ">";
-    page += strcmp(v,"auto")==0 ? "Auto / Авто" : strcmp(v,"mono")==0 ? "Monochrome / Ч-б" : "Color / Цветной";
+    page += strcmp(v,"auto")==0 ? "Auto" : strcmp(v,"mono")==0 ? "Monochrome" : "Color";
     page += "</option>";
   }
-  page += "</select></label><label>Output language / Язык печати IPP<br><select name='language'>";
+  page += "</select></label><label><span data-ru='Язык печати IPP'>Output language</span><br><select name='language'>";
   for(const char* v : {"auto","pcl5","pcl6","ps"}) {
     page += "<option value='" + String(v) + "'";
     if(mobileLanguage==v) page += " selected";
+    if(strcmp(v,"auto")==0) page += " data-ru='Авто (PCL 5 &gt; PCL XL &gt; PS)'";
     page += ">";
     page += strcmp(v,"auto")==0 ? "Auto (PCL 5 > PCL XL > PS)" : strcmp(v,"pcl5")==0 ? "PCL 5" : strcmp(v,"pcl6")==0 ? "PCL XL (PCL 6)" : "PostScript";
     page += "</option>";
   }
-  page += "</select><br>Active / Выбран: " + String(mobileprint::outputLanguageName(mobileIpp.outputLanguage())) +
-    "<br><small>Auto uses USB command set. If none is detected, select a supported language manually. / Авто по USB; если язык не найден, выберите поддерживаемый вручную.</small></label><label>Duplex / Дуплекс<br><select name='duplex'>";
+  page += "</select><br><span data-ru='Выбран'>Active</span>: " + (mobileIpp.outputLanguage()==mobileprint::OutputLanguage::None?portalLabel("None","Не выбран"):String(mobileprint::outputLanguageName(mobileIpp.outputLanguage()))) +
+    "<br><small><span data-ru='Авто по USB; если язык не найден, выберите поддерживаемый вручную.'>Auto uses USB command set. If none is detected, select a supported language manually.</span></small></label><label><span data-ru='Двусторонняя печать'>Duplex</span><br><select name='duplex'>";
 
   for (const char* v : {"auto", "off", "on"}) {
     page += "<option value='" + String(v) + "'";
     if (mobileDuplex == v) page += " selected";
+    page += strcmp(v,"auto")==0 ? " data-ru='Авто'" : strcmp(v,"off")==0 ? " data-ru='Нет'" : " data-ru='Да'";
     page += ">";
-    page += strcmp(v,"auto")==0 ? "Auto / Авто" : strcmp(v,"off")==0 ? "Off / Нет" : "On / Есть";
+    page += strcmp(v,"auto")==0 ? "Auto" : strcmp(v,"off")==0 ? "Off" : "On";
     page += "</option>";
   }
-  page += "</select></label><button>Save / Сохранить</button></form>"
-    "<h2>Printer diagnostics / Диагностика</h2><p>USB status is polled automatically. PJL can wake the printer.</p>"
-    "<form action='/printer-pjl' method='POST'><button>PJL status / Опросить PJL</button></form>";
+  page += "</select></label><button class='menu-btn'><span data-ru='Сохранить'>Save</span></button></form>"
+    "<h2><span data-ru='Диагностика принтера'>Printer diagnostics</span></h2><p><span data-ru='Статус USB опрашивается автоматически. PJL может разбудить принтер.'>USB status is polled automatically. PJL can wake the printer.</span></p>"
+    "<form action='/printer-pjl' method='POST'><button class='menu-btn'><span data-ru='Опросить PJL'>PJL status</span></button></form>"
+    "<p><a class='menu-btn' href='/supplies'><span data-ru='Расходные материалы'>Supplies</span></a></p>";
   auto langs=printerdiscovery::languagesFromId(printerDeviceId.c_str());
   String langList=String(langs.declared.c_str());
   langList.replace("&","&amp;"); langList.replace("<","&lt;"); langList.replace(">","&gt;");
-  page += "<h3>Printer languages / Языки принтера (IEEE 1284)</h3><p style='overflow-wrap:anywhere'>" + (langList.length()?langList:String("Unknown / Нет данных")) + "</p>";
+  page += "<h3><span data-ru='Языки принтера (IEEE 1284)'>Printer languages (IEEE 1284)</span></h3><p style='overflow-wrap:anywhere'>" + (langList.length()?langList:String("<span data-ru='Нет данных'>Unknown</span>")) + "</p>";
   page += "<p>PCL 5: ";
-  if(langs.pcl5) page += "Declared / Заявлен";
-  else if(langs.pcl) page += "PCL, version unspecified / Версия не указана";
-  else if(langs.declared.empty()) page += "Unknown / Нет данных";
-  else page += "Not declared / Не заявлен";
+  if(langs.pcl5) page += "<span data-ru='Заявлен'>Declared</span>";
+  else if(langs.pcl) page += "<span data-ru='PCL, версия не указана'>PCL, version unspecified</span>";
+  else if(langs.declared.empty()) page += "<span data-ru='Нет данных'>Unknown</span>";
+  else page += "<span data-ru='Не заявлен'>Not declared</span>";
   page += "</p><p>PCL XL / PCL 6: ";
-  page += langs.pclXL ? "Declared / Заявлен" : langs.declared.empty() ? "Unknown / Нет данных" : "Not declared / Не заявлен";
+  page += langs.pclXL ? "<span data-ru='Заявлен'>Declared</span>" : langs.declared.empty() ? "<span data-ru='Нет данных'>Unknown</span>" : "<span data-ru='Не заявлен'>Not declared</span>";
   page += "<br>PostScript: ";
-  page += langs.postscript ? "Declared / Заявлен" : langs.declared.empty() ? "Unknown / Нет данных" : "Not declared / Не заявлен";
-  page += "</p><p>Reported capabilities only; Raster compatibility requires a print test. / Данные принтера; совместимость языка проверяется печатью.</p>";
+  page += langs.postscript ? "<span data-ru='Заявлен'>Declared</span>" : langs.declared.empty() ? "<span data-ru='Нет данных'>Unknown</span>" : "<span data-ru='Не заявлен'>Not declared</span>";
+  page += "</p><p><span data-ru='Данные принтера; совместимость языка проверяется печатью.'>Reported capabilities only; raster compatibility requires a print test.</span></p>";
   String id=printerDeviceId; id.replace("&","&amp;"); id.replace("<","&lt;"); id.replace(">","&gt;");
-  page += "<h3>IEEE 1284 Device ID</h3><pre style='white-space:pre-wrap;overflow-wrap:anywhere'>" + (id.length()?id:String("Unavailable / Нет данных")) + "</pre></html>";
+  page += "<h3><span data-ru='Идентификатор устройства IEEE 1284'>IEEE 1284 Device ID</span></h3><pre style='white-space:pre-wrap;overflow-wrap:anywhere'>" + (id.length()?id:String("<span data-ru='Нет данных'>Unavailable</span>")) + "</pre>";
+  portalFinishLocale(page,nullptr);
   configServer.send(200, "text/html; charset=utf-8", page);
 }
 
@@ -1943,6 +2004,106 @@ void handleAirPrintSave() {
   prefs.putBool("air", airprintEnabled); prefs.putString("profile", p); prefs.putString("duplex", d); prefs.putString("language",lang); prefs.end();
   refreshMobilePrintProfile();
   configServer.sendHeader("Location", "/airprint"); configServer.send(303);
+}
+
+bool collectSupplyRaw(bool canon,const supplydiag::Interface* ews,std::string& raw){
+  if(!canon&&!ews)return false;
+  if(canon&&!printerHasInEndpoint)return false;
+  if(!canon){
+    const auto req=supplydiag::request();
+    for(size_t p=0;p<req.size();){
+      uint8_t n=uint8_t(std::min<size_t>(ews->outMps,req.size()-p));
+      ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7,ewsOutToggle);
+      ch375WrUsbData((const uint8_t*)req.data()+p,n);
+      if(!ch375IssueToken(ews->out&15,USB_PID_OUT,1000))return false;
+      ewsOutToggle=!ewsOutToggle;p+=n;
+    }
+    if(req.size()%ews->outMps==0){
+      ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7,ewsOutToggle);ch375WrUsbData(nullptr,0);
+      if(!ch375IssueToken(ews->out&15,USB_PID_OUT,1000))return false;
+      ewsOutToggle=!ewsOutToggle;
+    }
+  }
+  uint32_t start=millis(),lastData=start;uint8_t buf[64];
+  const char* stopReason="read limit";unsigned packets=0,zeros=0;
+  bool allFields=false;
+  while(millis()-start<(canon?6000u:15000u)&&raw.size()<16384){
+    uint8_t n=0;
+    if(canon){
+      if(!ch375DoBulkInTransfer(printerInEndpoint,buf,sizeof(buf),&n,raw.empty()?1000:300))break;
+    }else{
+      const uint32_t idle=millis()-lastData,limit=allFields?300u:5000u;
+      if(idle>=limit){stopReason=allFields?"all CMYK fields; idle":"idle (no payload)";break;}
+      ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP6,ewsInToggle);
+      if(!ch375IssueToken(ews->in&15,USB_PID_IN,std::min<uint32_t>(3000,limit-idle))){
+        stopReason=allFields?"all CMYK fields; IN timeout/error":"IN timeout/error";break;
+      }
+      ewsInToggle=!ewsInToggle;n=ch375RdUsbDataInto(buf,sizeof(buf));
+    }
+    if(!n){if(canon)break;++zeros;delay(1);continue;}
+    ++packets;lastData=millis();
+    raw.append((const char*)buf,std::min<size_t>(n,16384-raw.size()));
+    if(supplydiag::complete(raw,canon)){stopReason="XML end";break;}
+    if(!canon)allFields=supplydiag::hpColorFieldsComplete(raw);
+  }
+  if(!canon)Serial.printf("[Supplies] EWS IN: %u bytes, %u packets, %u ZLP, %lu ms, stop=%s\n",
+    unsigned(raw.size()),packets,zeros,(unsigned long)(millis()-start),stopReason);
+  return !raw.empty();
+}
+
+// Manual read only; no background queries or PJL/print commands.
+String supplyHtmlEscape(String t){t.replace("&","&amp;");t.replace("<","&lt;");t.replace(">","&gt;");return t;}
+bool supplyCacheValid(){return printerReady&&supplyCacheGeneration==supplyGeneration;}
+bool isCanonSupply(){
+  String id=printerDeviceId;id.toUpperCase();return supplyVid==0x04a9&&id.indexOf("IVEC")>=0;
+}
+void handleSupplyRefresh(){
+  if(!checkPost())return;
+  if(!printerReady||jobInProgress || mobileIpp.busy()){configServer.send(409,"text/plain","Printer unavailable or print job active");return;}
+  auto generation=supplyGeneration;bool canon=isCanonSupply();
+  const auto* ep=supplyVid==0x03f0?supplydiag::ews(supplyInterfaces):nullptr;
+  supplySnapshot={};supplyRaw.clear();supplyUpdated=0;supplyCacheGeneration=generation;
+  if(!canon&&!ep)supplyResult="No compatible supplies interface detected / Интерфейс не найден";
+  else{
+    bool got=collectSupplyRaw(canon,ep,supplyRaw);
+    if(!printerReady||generation!=supplyGeneration){supplyRaw.clear();configServer.send(409,"text/plain","Printer changed");return;}
+    if(got)supplySnapshot=canon?supplydiag::canon(supplyRaw):supplydiag::hp(supplyRaw);
+    supplyResult=supplySnapshot.levels.empty()?"No valid levels / Нет данных":supplySnapshot.partial?"Partial USB reply / Неполный ответ USB":"OK";
+    if(!supplySnapshot.levels.empty())supplyUpdated=millis();
+    Serial.printf("[Supplies] %s: %u bytes, %u levels\n",canon?"Canon IVEC":"HP EWS",unsigned(supplyRaw.size()),unsigned(supplySnapshot.levels.size()));
+  }
+  configServer.sendHeader("Location","/supplies");configServer.send(303);
+}
+void handleSupplyStatus(){
+  if(!checkPortalAuth())return;
+  String page="<!doctype html><html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title data-title-ru='Расходные материалы'>Supplies</title><style>body{font:16px system-ui;max-width:780px;margin:24px auto;padding:12px;background:#0f172a;color:#e2e8f0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#1e293b;padding:12px;border-radius:8px}progress{appearance:none;-webkit-appearance:none;width:160px;max-width:42vw;height:13px;border:1px solid #94a3b8;border-radius:4px;overflow:hidden;vertical-align:middle;background:#334155;--ink:#64748b}progress::-webkit-progress-bar{background:#334155}progress::-webkit-progress-value{background:var(--ink)}progress::-moz-progress-bar{background:var(--ink)}progress.k{--ink:#030712;border-color:#94a3b8;background:#94a3b8}progress.k::-webkit-progress-bar{background:#94a3b8}progress.c{--ink:#22d3ee}progress.m{--ink:#e879f9}progress.y{--ink:#facc15}progress.color{--ink:linear-gradient(90deg,#22d3ee,#e879f9,#facc15)}.menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}</style><nav class='menu-actions'><a class='menu-btn' href='/'><span data-ru='Панель'>Dashboard</span></a><a class='menu-btn' href='/airprint'>AirPrint / IPP</a></nav><h2><span data-ru='Расходные материалы'>Supplies</span></h2><form action='/supplies-refresh' method='POST'><button class='menu-btn'><span data-ru='Обновить'>Refresh</span></button></form><p><span data-ru='Только ручной опрос USB; может разбудить принтер.'>Manual USB read only; may wake printer.</span></p>";
+  page+="<p>"+portalStatusLabel(supplyCacheValid()?supplyResult:String("Not queried"))+"</p>";
+  if(supplyCacheValid()){
+    for(const auto& l:supplySnapshot.levels){
+      page+=String("<p>")+portalCartridgeLabel(l.name)+": ";
+      if(l.percent>=0)page+=String("<progress class='")+portalCartridgeColor(l.name)+"' max='100' value='"+l.percent+"'></progress> "+l.percent+"%";
+      else page+="<span data-ru='Неизвестно'>Unknown</span>";
+      if(l.pages>=0)page+=String(" &mdash; ~")+l.pages+" <span data-ru='стр.'>pages</span>";
+      else if(supplySnapshot.source=="HP EWS XML"&&l.percent>=0)page+=" &mdash; <span data-ru='остаток страниц неизвестен'>page estimate unknown</span>";
+      page+="</p>";
+    }
+    if(!supplySnapshot.detail.empty())page+="<p>"+portalSupplyDetail(supplySnapshot.detail)+"</p>";
+    if(!supplyRaw.empty())page+="<details><summary><span data-ru='Сырой ответ USB'>Raw USB reply</span></summary><pre>"+supplyHtmlEscape(String(supplyRaw.c_str()))+"</pre></details>";
+  }
+  page+="<h3><span data-ru='Интерфейсы USB'>USB interfaces</span></h3><pre>";
+  if(printerReady)for(const auto& i:supplyInterfaces){char b[110];snprintf(b,sizeof(b),"IF %u alt %u class %02X/%02X/%02X OUT %02X (%u) IN %02X (%u)\n",i.number,i.alt,i.cls,i.sub,i.proto,i.out,i.outMps,i.in,i.inMps);page+=b;}
+  page+="</pre><p><a class='menu-btn' href='/api/supplies'><span data-ru='JSON'>JSON</span></a></p>";
+  portalFinishLocale(page,nullptr);
+  configServer.send(200,"text/html; charset=utf-8",page);
+}
+void handleSupplyApi(){
+  if(!checkPortalAuth())return;
+  bool valid=supplyCacheValid();
+  String j="{\"status\":\""+jsonEscape(valid?supplyResult:String("Not queried"))+"\",\"source\":\""+jsonEscape(valid?String(supplySnapshot.source.c_str()):String(""))+"\",\"levels\":[";
+  bool first=true;
+  if(valid)for(const auto& l:supplySnapshot.levels){if(!first)j+=",";first=false;j+=String("{\"name\":\"")+l.name+"\",\"percent\":"+(l.percent<0?String("null"):String(l.percent))+",\"pagesRemaining\":"+(l.pages<0?String("null"):String(l.pages))+"}";}
+  j+=String("],\"partial\":")+(valid&&supplySnapshot.partial?"true":"false")+",\"raw\":\""+jsonEscape(valid?String(supplyRaw.c_str()):String(""))+"\"}";
+  configServer.send(200,"application/json; charset=utf-8",j);
 }
 
 void handleManualPjlStatus() {
@@ -2046,6 +2207,9 @@ void webPortalBegin() {
   configServer.on("/airprint", HTTP_GET, handleAirPrintSettings);
   configServer.on("/airprint", HTTP_POST, handleAirPrintSave);
   configServer.on("/printer-pjl", HTTP_POST, handleManualPjlStatus);
+  configServer.on("/supplies", HTTP_GET, handleSupplyStatus);
+  configServer.on("/supplies-refresh", HTTP_POST, handleSupplyRefresh);
+  configServer.on("/api/supplies", HTTP_GET, handleSupplyApi);
   configServer.on("/description.xml", HTTP_GET, handleDescriptionXml);
   configServer.on("/portal-password", HTTP_POST, handleSetPortalPassword);
   configServer.on("/reset-wifi", HTTP_POST, handleResetWifi);

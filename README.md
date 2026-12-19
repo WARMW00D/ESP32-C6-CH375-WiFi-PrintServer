@@ -4,7 +4,7 @@
 
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
-## Status — V0.2.7
+## Status — V0.2.11
 
 Color and monochrome IPP/AirPrint raster printing on a USB printer, quiet status, and Windows IPP printing have been tested by WARMW00D on earlier test builds. Adaptive lossless PCL Mode 2/3, real USB identity and fast CH375 parallel burst writing are included. Current source release; no binary build is claimed. [PC testing instructions](AIRPRINT_TEST.md).
 
@@ -89,6 +89,18 @@ cannot retract pages already sent or printed. A completed IPP job means the
 USB transfer succeeded, not that physical paper output was confirmed.
 The portal password does not protect port 631.
 
+## Supplies diagnostics
+
+**USB supplies status:** HP EWS XML reported CMYK toner levels on a physical S3-connected printer. Canon PIXMA IVEC parser support is unverified on hardware; no Canon BJL/CAPT converter is included. CH375B supplies transport remains hardware-unverified. The portal uses its selected UI language and color-coded bars; estimated remaining pages are shown when reported by the printer. Partial replies are labeled, and unavailable values remain unknown. IPP/SNMP cartridge reporting is not implemented.
+
+Open /supplies or the Supplies link on the dashboard. Manual refresh reads USB only when no print job is active. HP EWS XML uses a separate vendor-specific interface FF/01/01; Canon IVEC reads the printer bulk IN without sending a command (protocol approach from [ngxson/esp32-usb-to-airprint](https://github.com/ngxson/esp32-usb-to-airprint), MIT). No background supply polling. Unknown values remain unknown. This is diagnostic support only: Canon BJL raster printing is not implemented. See [SUPPLIES_TEST.md](SUPPLIES_TEST.md).
+
+Menu previews reconstructed from the firmware UI (example data, not live device screenshots):
+
+![AirPrint / IPP](Portal-airprint-EN-preview.png)
+
+![Supplies](Portal-supplies-EN-preview.png)
+
 ## Printer languages (USB diagnostics)
 
 The portal shows the printer's own IEEE 1284 command set (CMD/COMMAND SET) on the dashboard and the AirPrint / IPP settings page. The API `/api/status` also exposes `languages`, `pcl5Declaration`, `pclXLDeclared` and `postscriptDeclared`. This is a passive reading of the USB identity already retrieved at enumeration, with no additional PJL query or print job.
@@ -136,7 +148,7 @@ Automatic OEM-driver selection is not guaranteed. The Microsoft IPP driver insta
 
 `PRINTSERVER_DEBUG` defaults to `0` in the sketch. Set it to `1` for verbose IPP status requests, SNMP OID traces, SSDP traffic and detailed timing/profile output. Startup, errors and job summaries remain visible by default. See [AIRPRINT_TEST.md](AIRPRINT_TEST.md).
 
-**CH375 parallel bus:** `CH375_FAST_BUS=2` is the tested default; use `1` (previous fast bus) or `0` (conservative GPIO) if the wiring requires it. On CP2025, mode 2 reduced CH375 packet write time from ~879 µs to ~358 µs.
+**CH375 parallel bus:** `CH375_FAST_BUS=2` is the tested default; use `1` (previous fast bus) or `0` (conservative GPIO) if the wiring requires it. In a physical color laser printer test, mode 2 reduced CH375 packet write time from ~879 µs to ~358 µs.
 
 ## Features
 

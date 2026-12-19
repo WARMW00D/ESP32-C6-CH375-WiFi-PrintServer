@@ -7,13 +7,13 @@
       "commit": "d514fc3beae85dd4c2b19781b93faa47bd6e996f"
     }
   },
-  "scope": "Streaming IPP PWG Raster and AirPrint URF to PCL 5, PCL XL class 1.1 and PostScript Level 2; USB language auto selection, manual override, unchanged RAW/LPR",
-  "hardware_tested": true,
-  "version": "V0.2.7",
+  "scope": "USB interface inventory and on-demand HP EWS XML / Canon IVEC supplies diagnostics; existing IPP/RAW/LPR",
+  "hardware_tested": false,
+  "version": "V0.2.11",
   "maintenance": "production-source",
   "firmware_binaries_included": false,
-  "latest_firmware_build_verified": true,
-  "verification": "Native host ASan/UBSan tests passed (leak detection disabled), PCL XL structural/row-content checks and PostScript Ghostscript interpreter tests passed. C6 0.2.7 was built and physically tested by WARMW00D on a USB HP Color LaserJet CP2025: all three IPP output languages produced matching color pages at 600 dpi. Other devices, duplex and Apple clients still require validation. No independent target build in this environment.",
+  "latest_firmware_build_verified": false,
+  "verification": "Previous S3 1.3.12 hardware report confirmed four HP EWS levels and four page estimates, with partial XML. Current source: host parser and simulated EWS tests, Arduino target build and hardware regression pending; CH375B EWS and Canon hardware unverified.",
   "host_tests_passed": true,
-  "build_verified": true
+  "build_verified": false
 }

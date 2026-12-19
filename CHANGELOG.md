@@ -1,3 +1,19 @@
+## V0.2.11
+
+- USB supplies diagnostics (HP EWS / Canon IVEC), CMYK bars, portal language integration and bounded idle wait. CH375B/Canon hardware verification pending.
+
+## V0.2.10 (test)
+
+- Localize AirPrint and supplies pages using the dashboard language; CMYK cartridge progress colors.
+
+## V0.2.9 (test)
+
+- Recover complete HP cartridge records from truncated USB EWS responses; display estimated pages remaining.
+
+## V0.2.8 (test)
+
+- Manual supplies diagnostics, full USB configuration descriptor, independent HP EWS endpoints, Canon IVEC back-channel parsing. No background supplies polling. Hardware verification pending.
+
 ## V0.2.7
 
 - Streaming PCL 5 / PCL XL / PostScript backends for IPP and AirPrint, Auto in priority order, manual override for any printer. RAW/LPR unchanged. Host tests passed; C6 device built and all three IPP color encoders physically verified at 600 dpi by WARMW00D.
