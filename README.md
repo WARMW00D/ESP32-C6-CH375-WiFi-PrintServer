@@ -6,7 +6,7 @@
 
 ## Status — V0.2.7
 
-USB CP2025 color and monochrome IPP/AirPrint raster printing, quiet status, and Windows IPP printing have been tested by WARMW00D on earlier test builds. Adaptive lossless PCL Mode 2/3, real USB identity and fast CH375 parallel burst writing are included. Current source release; no binary build is claimed. [PC testing instructions](AIRPRINT_TEST.md).
+Color and monochrome IPP/AirPrint raster printing on a USB printer, quiet status, and Windows IPP printing have been tested by WARMW00D on earlier test builds. Adaptive lossless PCL Mode 2/3, real USB identity and fast CH375 parallel burst writing are included. Current source release; no binary build is claimed. [PC testing instructions](AIRPRINT_TEST.md).
 
 ### Limitations
 
@@ -61,7 +61,7 @@ python tools/airprint_smoke.py 192.168.1.100
 python tools/airprint_pdf.py 192.168.1.100 test.pdf --color --dpi 600
 ```
 
-The URF protocol, Bonjour discovery, monochrome/color output and streaming were tested using PC scripts and a physical CP2025 on earlier test builds. Apple iOS/iPadOS/macOS printing itself has **not yet been verified on Apple hardware**. See [AIRPRINT_TEST.md](AIRPRINT_TEST.md) for troubleshooting and detailed limitations.
+The URF protocol, Bonjour discovery, monochrome/color output and streaming were tested using PC scripts and a physical USB printer on earlier test builds. Apple iOS/iPadOS/macOS printing itself has **not yet been verified on Apple hardware**. See [AIRPRINT_TEST.md](AIRPRINT_TEST.md) for troubleshooting and detailed limitations.
 
 ## Android printing (IPP)
 
@@ -114,7 +114,7 @@ To test a new encoder, select its language in the portal and run `python tools/a
 **Driverless IPP (for compatible printers)**
 
 1. Connect the USB printer and the PC to the same trusted LAN.
-2. In Windows Settings → Printers & scanners → Add device, select the USB printer's detected model (e.g. HP Color LaserJet CP2025). The mDNS hostname of the bridge is unchanged.
+2. In Windows Settings → Printers & scanners → Add device, select the USB printer's detected model. The mDNS hostname of the bridge is unchanged.
 3. Windows may take some time to install **Microsoft IPP Class Driver**. The printer properties may show that driver as the model; this is normal. Color, A4 and 300/600 dpi come from IPP capabilities.
 4. Print the bundled [test.pdf](test.pdf). PWG Raster / URF are converted to the configured native printer language. No printer-specific driver is required for this mode, but the printer must accept the emitted raster commands. Host-based proprietary or unsupported printer languages still require a matching driver via RAW/LPR.
 
