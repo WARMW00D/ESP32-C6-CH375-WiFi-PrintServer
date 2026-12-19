@@ -1,3 +1,10 @@
+## V0.2.5
+- Promote tested AirPrint/IPP, USB identity, SNMP discovery and adaptive RGB compression to main.
+- CH375_FAST_BUS=2 by default; keep 0/1 compatibility modes.
+- PRINTSERVER_DEBUG=0 by default; opt-in full trace.
+- English test PDF and Windows IPP / manual HP CP202X PS RAW setup in both READMEs.
+- Earlier C6 test builds hardware-tested by WARMW00D; release-specific target build pending.
+
 ## V0.2.4 (experimental)
 - Advertise real IEEE1284 model as IPP DNS-SD instance; keep hostname.
 - Expand SNMP system and RAW channel OIDs, support GETBULK and query trace.

@@ -1,5 +1,5 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (V0.2.4) — WiFi принт-сервер:
+//  esp32-c6-ch375-printserver.ino  (V0.2.5) — WiFi принт-сервер:
 //  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
 //  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
 //  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
@@ -42,6 +42,10 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
+// Optional verbose network/USB profiling. 0 = normal production log; 1 = debug.
+#ifndef PRINTSERVER_DEBUG
+#define PRINTSERVER_DEBUG 0
+#endif
 #include "MobilePrint.h"
 #include "PrinterDiscovery.h"
 #include "esp_wifi.h"
@@ -78,9 +82,9 @@ mobileprint::Server mobileIpp(mobileWrite, mobileReady, mobileFlush, mobileActiv
 #define CH375_INT_PIN 20
 
 // Experimental faster parallel bus (register writes instead of digitalWrite).
-// Mode 1 is the proven default. Mode 2 enables experimental burst writing.
+// Mode 2 is the default tested on CP2025. Use mode 1 or 0 if necessary.
 #ifndef CH375_FAST_BUS
-#define CH375_FAST_BUS 1
+#define CH375_FAST_BUS 2
 #endif
 #if CH375_FAST_BUS
 #include "soc/gpio_reg.h"
@@ -570,7 +574,7 @@ bool ch375DoBulkOutTransfer(uint8_t targetEndpoint, const uint8_t *buf, uint8_t 
     ch375ToggleSend = !ch375ToggleSend;
     usbProfile.bytes += len;
   }
-  if (mobileIpp.busy() && uint32_t(millis() - usbProfile.lastReport) >= 5000) {
+  if (PRINTSERVER_DEBUG && mobileIpp.busy() && uint32_t(millis() - usbProfile.lastReport) >= 5000) {
     usbProfile.lastReport = millis();
     usbProfilePrint();
   }
@@ -1234,7 +1238,7 @@ void ssdpSendNotify() {
   ssdpUdp.beginPacket(IPAddress(239, 255, 255, 250), SSDP_PORT);
   ssdpUdp.write((const uint8_t *)notify.c_str(), notify.length());
   ssdpUdp.endPacket();
-  Serial.println("[SSDP] Отправлен NOTIFY ssdp:alive.");
+  if(PRINTSERVER_DEBUG) Serial.println("[SSDP] Отправлен NOTIFY ssdp:alive.");
 }
 
 void ssdpLoop() {
@@ -1259,7 +1263,7 @@ void ssdpLoop() {
         ssdpUdp.beginPacket(remoteIp, remotePort);
         ssdpUdp.write((const uint8_t *)resp.c_str(), resp.length());
         ssdpUdp.endPacket();
-        Serial.printf("[SSDP] M-SEARCH от %s:%u -> отвечаю\n", remoteIp.toString().c_str(), remotePort);
+        if(PRINTSERVER_DEBUG) Serial.printf("[SSDP] M-SEARCH от %s:%u -> отвечаю\n", remoteIp.toString().c_str(), remotePort);
       }
     }
   }
@@ -1830,16 +1834,16 @@ void pollPrinterDiscovery() {
   int got=discoveryUdp.read(packet,n);
   if(got!=n) return;
   String actualModel=discoveredPrinterModel();
-  Serial.printf("[SNMP] RX %d bytes from %s\n",got,discoveryUdp.remoteIP().toString().c_str());
+  if(PRINTSERVER_DEBUG) Serial.printf("[SNMP] RX %d bytes from %s\n",got,discoveryUdp.remoteIP().toString().c_str());
   auto reply=printerdiscovery::respond(packet,size_t(got),{
     actualModel.c_str(), printerSerial.c_str(), printerDeviceId.c_str(),
     printerReady, mobileIpp.busy(), usbPortStatus, uint32_t(millis()/10)
-  },snmpDiscoveryTrace);
+  },PRINTSERVER_DEBUG ? snmpDiscoveryTrace : nullptr);
   if(!reply.empty()) {
     discoveryUdp.beginPacket(discoveryUdp.remoteIP(),discoveryUdp.remotePort());
     discoveryUdp.write(reply.data(),reply.size());
-    int ok=discoveryUdp.endPacket(); Serial.printf("[SNMP] TX %u bytes (%d)\n",unsigned(reply.size()),ok);
-  } else Serial.println("[SNMP] No reply: unsupported or malformed request");
+    int ok=discoveryUdp.endPacket(); if(PRINTSERVER_DEBUG || !ok) Serial.printf("[SNMP] TX %u bytes (%d)\n",unsigned(reply.size()),ok);
+  } else if(PRINTSERVER_DEBUG) Serial.println("[SNMP] No reply: unsupported or malformed request");
 }
 
 void refreshMobilePrintProfile() {

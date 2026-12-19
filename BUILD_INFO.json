@@ -7,11 +7,11 @@
       "commit": "d514fc3beae85dd4c2b19781b93faa47bd6e996f"
     }
   },
-  "scope": "Experimental IPP AirPrint URF and PWG -> PCL 5 RGB/mono / A4 300/600 dpi / CH375 USB bridge / one copy; quiet USB GET_PORT_STATUS + manual PJL",
+  "scope": "IPP/AirPrint URF and PWG -> PCL 5 mono/RGB; adaptive Mode 2/3; USB GET_PORT_STATUS; IEEE1284 and read-only SNMP; device DNS-SD name; quiet default log; source release",
   "hardware_tested": false,
-  "version": "V0.2.1",
-  "maintenance": "experimental-test-branch",
+  "version": "V0.2.5",
+  "maintenance": "test-branch-source",
   "firmware_binaries_included": false,
   "latest_firmware_build_verified": false,
-  "verification": "Shared decoder and IPP host tests passed (ASan/UBSan); two real PDF-derived URF files processed. S3 parent tested physically; C6 firmware build and hardware pending. Quiet status change source-reviewed; Arduino compilation and device test pending."
+  "verification": "WARMW00D confirmed HP CP2025 color URF with adaptive Mode 3, CH375_FAST_BUS=2, quiet status, USB ID, automatic installation and PWG Raster Microsoft IPP printing on prior test builds; native HP CP202X PS can be selected manually. Release default/debug changes host-tested; exact release Arduino build and physical test pending. Android default service and HP plugin printing confirmed; HP plugin information query and replacing IPP driver with HP PS failed. PPM port-count ASN.1 fix pending target validation."
 }
