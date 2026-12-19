@@ -1,9 +1,16 @@
+## V0.2.7
+
+- Streaming PCL 5 / PCL XL / PostScript backends for IPP and AirPrint, Auto in priority order, manual override for any printer. RAW/LPR unchanged. Host tests passed; C6 device built and all three IPP color encoders physically verified at 600 dpi by WARMW00D.
+
+## V0.2.6
+
+- Passive IEEE 1284 printer language detection, portal and API diagnostics. Existing printing paths unchanged.
+
 ## V0.2.5
 - Promote tested AirPrint/IPP, USB identity, SNMP discovery and adaptive RGB compression to main.
 - CH375_FAST_BUS=2 by default; keep 0/1 compatibility modes.
 - PRINTSERVER_DEBUG=0 by default; opt-in full trace.
-- Fix PPM port-count ASN.1 type; Windows receives the real IEEE1284 identity and RAW 9100 (confirmed on S3 using the shared implementation). Automatic OEM driver selection remains unresolved.
-- English test PDF and Windows IPP / manual HP CP202X PS RAW setup in both READMEs.
+- English test PDF and Windows IPP / manual compatible manufacturer driver RAW setup in both READMEs.
 - Earlier C6 test builds hardware-tested by WARMW00D; release-specific target build pending.
 
 ## V0.2.4 (experimental)

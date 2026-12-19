@@ -1,5 +1,4 @@
-V0.1.8 — ESP32-C6 + CH375B
-Source-only / Только исходники.
-Сборка: LOCAL_TEST_ru.md / Build: LOCAL_TEST_en.md
-A4, монохром / monochrome, 600/300 dpi, P2015d duplex.
-Разработка завершена; только исправления багов. / Bug fixes only.
+esp32-c6-ch375-printserver — 0.2.7
+Source release / Исходники.
+Build and testing: README.md, LOCAL_TEST_en.md, AIRPRINT_TEST.md, MULTILANG_TEST.md.
+Сборка и проверка: README_ru.md, LOCAL_TEST_ru.md.

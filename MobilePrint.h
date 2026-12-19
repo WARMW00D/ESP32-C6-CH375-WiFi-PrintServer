@@ -21,12 +21,15 @@ class Server {
     if (!begun_) { listener_.begin(); listener_.setNoDelay(true); begun_ = true; }
   }
   // Configure before advertising, and only change capabilities between print jobs.
-  void configure(bool air, bool color, bool duplex, const char *model, const char *deviceId = "") {
+  void configure(bool air, bool color, bool duplex, const char *model, const char *deviceId = "", OutputLanguage language=OutputLanguage::Pcl5, bool pjl=true) {
     if (busy()) return;
-    bool changed = air_ != air || color_ != color || duplex_ != duplex || model_ != model || deviceId_ != deviceId;
+    bool changed = air_ != air || color_ != color || duplex_ != duplex || model_ != model || deviceId_ != deviceId || language_!=language || usePjl_!=pjl;
+    if(language_!=language) Serial.printf("[IPP] Output language: %s\n",outputLanguageName(language));
     air_ = air; color_ = color; duplex_ = duplex; model_ = model; deviceId_ = deviceId;
+    language_=language; usePjl_=pjl;
     if (changed && advertised_) advertise(host_.c_str(), true);
   }
+  OutputLanguage outputLanguage() const { return language_; }
   void advertise(const char *hostname, bool replaceExisting = false) {
     // Replace registration when user changes capabilities or Wi-Fi reconnects.
     String h = hostname; host_ = h;
@@ -100,6 +103,9 @@ class Server {
   uint32_t activeId_ = 0, activeSince_ = 0, nextId_ = 1;
   String host_ = "esp32-printserver", model_ = "ESP32 Print Server";
   std::string deviceId_;
+  OutputLanguage language_=OutputLanguage::Pcl5;
+  bool usePjl_=true;
+  bool canPrint() const { return language_!=OutputLanguage::None && ready_(); }
   uint8_t docRx_[4096];
   size_t rxPos_ = 0, rxLen_ = 0;
   uint64_t rxUs_ = 0, drainUs_ = 0;
@@ -121,7 +127,7 @@ class Server {
   }
   void prepareRaster(const Request &q) {
     rxPos_ = rxLen_ = 0; rxUs_ = drainUs_ = 0; rxReads_ = 0;
-    raster_.reset(); raster_.setDuplex(q.sides.c_str());
+    raster_.reset(); raster_.setLanguage(language_,usePjl_); raster_.setDuplex(q.sides.c_str());
     raster_.setColor(color_ && q.color != "monochrome");
     raster_.setFormat(q.format == "image/urf");
   }
@@ -197,9 +203,9 @@ class Server {
     r.text(0x41, "printer-location", "Local USB");
     r.text(0x45, "printer-more-info", std::string("http://") + address().c_str() + "/");
     r.integer("printer-up-time", millis()/1000);
-    r.integer("printer-state", busy() ? 4 : ready_() ? 3 : 5, 0x23);
-    r.text(0x44, "printer-state-reasons", busy() ? "none" : ready_() ? "none" : "offline");
-    r.boolean("printer-is-accepting-jobs", !busy() && ready_());
+    r.integer("printer-state", busy() ? 4 : canPrint() ? 3 : 5, 0x23);
+    r.text(0x44, "printer-state-reasons", busy() ? "none" : language_==OutputLanguage::None ? "other" : canPrint() ? "none" : "offline");
+    r.boolean("printer-is-accepting-jobs", !busy() && canPrint());
     r.integer("queued-job-count", busy() ? 1 : 0);
     r.text(0x44, "ipp-versions-supported", "1.1"); r.text(0x44, "", "2.0");
     bool first = true;
@@ -264,7 +270,7 @@ class Server {
     if (validation) { status(s, validation, "Unsupported format or printer settings; use advertised A4 capabilities"); return; }
     switch (q.operation) {
       case GetPrinterAttributes: { Response r(q); printerAttributes(r); respond(s, r); break; }
-      case ValidateJob: status(s, Ok); break;
+      case ValidateJob: status(s, language_==OutputLanguage::None?ServiceUnavailable:Ok); break;
       case GetJobs: {
         Response r(q);
         for (const auto &j : jobs_) {
@@ -286,7 +292,8 @@ class Server {
       case CreateJob:
       case PrintJob: {
         if (busy()) { status(s, PrinterBusy); break; }
-        if (!ready_()) { status(s, ServiceUnavailable, "USB printer not ready"); break; }
+        if (language_==OutputLanguage::None) { status(s, ServiceUnavailable, "No supported printer language; select manually in web portal"); break; }
+        if (!canPrint()) { status(s, ServiceUnavailable, "USB printer not ready"); break; }
         uint32_t id = nextId_++;
         if (!id) id = nextId_++;
         Job &j = jobs_[id % 4]; j = Job(); j.id = id; j.created = millis()/1000;
@@ -425,8 +432,8 @@ class Server {
     if (!flush_()) { failActive("aborted-by-system"); status(s, InternalError, "USB transfer failed"); return; }
     Job *j = job(s.jobId); j->state = 9; j->reason = "none";
     Serial.printf("[IPP] Job %u: %u pages transferred to USB (physical completion not tracked)\n", unsigned(j->id), unsigned(raster_.pages()));
-    Serial.printf("[IPP] Raster input=%llu bytes; PCL output=%llu bytes; RGB rows Mode2=%u Mode3=%u; job time=%lu ms\n",
-                  (unsigned long long)raster_.inputBytes(), (unsigned long long)raster_.pclBytes(),
+    Serial.printf("[IPP] Raster input=%llu bytes; %s output=%llu bytes; PCL5 RGB rows Mode2=%u Mode3=%u; job time=%lu ms\n",
+                  (unsigned long long)raster_.inputBytes(), outputLanguageName(raster_.language()), (unsigned long long)raster_.pclBytes(),
                   unsigned(raster_.mode2Rows()), unsigned(raster_.mode3Rows()),
                   (unsigned long)(millis() - activeSince_));
     if(PRINTSERVER_DEBUG) Serial.printf("[IPP] Buffered socket reads=%u, read=%llu ms; raster drain (incl. USB)=%llu ms\n", unsigned(rxReads_), (unsigned long long)(rxUs_/1000), (unsigned long long)(drainUs_/1000));

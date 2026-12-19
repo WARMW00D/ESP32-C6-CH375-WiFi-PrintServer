@@ -1,10 +1,11 @@
 #pragma once
-// Streaming PWG Raster -> PCL 5: A4, 300/600 dpi, simplex or duplex.
+// Streaming PWG/URF -> PCL 5, PCL XL, PostScript: A4, 300/600 dpi, simplex or duplex.
 // Format reference: PWG 5102.4-2012, sections 4.2-4.4.
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+#include "PrintLanguage.h"
 
 #ifndef MOBILE_PRINT_COLOR_DELTA
 #define MOBILE_PRINT_COLOR_DELTA 1
@@ -85,7 +86,7 @@ class PwgRaster {
     state_ = Sync; pos_ = rowPos_ = row_ = pages_ = repeat_ = run_ = 0;
     urf_ = false; expectedPages_ = 0; pixelPos_ = 0; colorPage_ = false;
     started_ = pageOpen_ = false; error_ = nullptr;
-    outLen_ = 0; blankRows_ = 0; inputBytes_ = pclBytes_ = 0; mode2Rows_ = mode3Rows_ = 0;
+    outLen_ = 0; blankRows_ = 0; inputBytes_ = pclBytes_ = 0; mode2Rows_ = mode3Rows_ = 0; psTupleN_=0; psTuple_=0; psColumn_=0;
   }
   const char *error() const { return error_; }
   bool usbError() const { return error_ && strcmp(error_, "USB write failed") == 0; }
@@ -101,6 +102,8 @@ class PwgRaster {
               sides && strcmp(sides, "two-sided-short-edge") == 0 ? 2 : 0;
   }
 
+  void setLanguage(OutputLanguage language, bool pjl=true) { language_=language; usePjl_=pjl; }
+  OutputLanguage language() const { return language_; }
   void setColor(bool enable) { allowColor_ = enable; }
   void setFormat(bool urf) { format_ = urf ? 1 : 0; }
 
@@ -174,7 +177,10 @@ class PwgRaster {
     if (state_ != Emit) return true;
     if (row_ >= margin_ && row_ < height_ - margin_) {
       const uint32_t outWidth = width_ - 2 * margin_;
-      if (colorPage_) {
+      if (colorPage_ && language_ != OutputLanguage::Pcl5) {
+        const uint8_t *rgb=rowData_+3*margin_;
+        if (!otherRow(rgb,outWidth*3)) return false;
+      } else if (colorPage_) {
         // RGB raster rows must be sent in full; zero padding would be black.
         const uint8_t *rgb = rowData_ + 3 * margin_;
         size_t count = outWidth * 3;
@@ -228,6 +234,11 @@ class PwgRaster {
         }
         if (black) bits_[x / 8] |= 0x80 >> (x & 7);
       }
+      if (language_ != OutputLanguage::Pcl5) {
+        // Both PS DeviceGray and the XL indexed palette use 0=black, 1=white.
+        for(size_t i=0;i<count;++i) bits_[i]^=255;
+        if(!otherRow(bits_,count)) return false;
+      } else {
       // PCL zero-fills the rest of a short row, so trailing white bytes are
       // dropped. Fully white rows are not sent at all: they are counted and
       // skipped with one Raster Y Offset before the next non-white row.
@@ -247,12 +258,16 @@ class PwgRaster {
             !write(packed_, packed)) return false;
       }
       }
+      }
     }
     ++row_;
     if (--repeat_) return true;
     if (row_ == height_) {
       blankRows_ = 0; // trailing white rows never need to be printed
-      if (!text("\033*rB\f")) return false;
+      if (language_ == OutputLanguage::Pcl5) { if (!text("\033*rB\f")) return false; }
+      else if (language_ == OutputLanguage::PclXL) {
+        if(!xlOp(0xb2) || !xlU16(1,0x31) || !xlOp(0x44)) return false;
+      } else if (!psEndRaster() || !text("grestore\nshowpage\n")) return false;
       pageOpen_ = false; ++pages_; state_ = Header;
     } else state_ = Repeat;
     return true;
@@ -263,14 +278,28 @@ class PwgRaster {
     if (!pages_ || state_ != Header || pos_ || (urf_ && expectedPages_ && expectedPages_ != UINT32_MAX && pages_ != expectedPages_)) return fail("Truncated or incomplete raster document");
     // Close the PCL language and the PJL job explicitly.  Some LaserJet
     // firmware keeps the USB status LED blinking until it sees EOJ/UEL.
-    return text("\033E\033%-12345X@PJL EOJ NAME=\"IPP\"\r\n\033%-12345X") && flushOut();
+    if(language_==OutputLanguage::Pcl5 && !text("\033E"))return false;
+    if(language_==OutputLanguage::PclXL && (!xlOp(0x49)||!xlOp(0x42)))return false;
+    if(language_==OutputLanguage::PostScript) {
+      char trailer[64];int n=snprintf(trailer,sizeof(trailer),"%%%%Trailer\n%%%%Pages: %u\n%%%%EOF\n",unsigned(pages_));
+      if(n<=0||size_t(n)>=sizeof(trailer)||!text(trailer))return false;
+    }
+    return closeLanguage() && flushOut();
   }
   void abort() {
     // A partial page may already have printed. Never resend failed USB bytes:
     // flushOut() drops its buffer before calling the writer. Buffered rows
     // that were never attempted are sent first so the PCL stream stays whole.
     if (started_) {
-      text("\033*rB\033E\033%-12345X@PJL EOJ NAME=\"IPP\"\r\n\033%-12345X");
+      if(language_==OutputLanguage::Pcl5) text("\033*rB\033E");
+      else if(language_==OutputLanguage::PclXL) {
+        // Do not synthesize the missing image data or finish a partial page.
+        // On PJL devices UEL aborts the language; otherwise close the USB job.
+      } else if(language_==OutputLanguage::PostScript && !usbError()) {
+        if(pageOpen_) { psEndRaster(); text("grestore\n"); }
+        text("%%EOF\n");
+      }
+      closeLanguage();
       flushOut();
     }
     reset();
@@ -324,6 +353,135 @@ class PwgRaster {
     return true;
   }
   bool text(const char *s) { return write(reinterpret_cast<const uint8_t *>(s), strlen(s)); }
+  OutputLanguage language_=OutputLanguage::Pcl5;
+  bool usePjl_=true;
+  uint32_t psTuple_=0;
+  uint8_t psTupleN_=0, psColumn_=0;
+  bool xlOp(uint8_t v) { return write(&v,1); }
+  bool xlU8(uint8_t v,uint8_t attr) {
+    const uint8_t b[]={0xc0,v,0xf8,attr};return write(b,sizeof(b));
+  }
+  bool xlU16(uint16_t v,uint8_t attr) {
+    const uint8_t b[]={0xc1,uint8_t(v),uint8_t(v>>8),0xf8,attr};return write(b,sizeof(b));
+  }
+  bool xlXY(uint16_t x,uint16_t y,uint8_t attr) {
+    const uint8_t b[]={0xd1,uint8_t(x),uint8_t(x>>8),uint8_t(y),uint8_t(y>>8),0xf8,attr};return write(b,sizeof(b));
+  }
+  bool xlData(size_t n) {
+    const uint8_t b[]={0xfa,uint8_t(n),uint8_t(n>>8),uint8_t(n>>16),uint8_t(n>>24)};
+    return write(b,sizeof(b));
+  }
+  bool closeLanguage() {
+    return !usePjl_ || text("\033%-12345X@PJL EOJ NAME=\"IPP\"\r\n\033%-12345X");
+  }
+  bool startOtherJob() {
+    if(usePjl_) {
+      if(!text("\033%-12345X@PJL JOB NAME=\"IPP\"\r\n"))return false;
+      // XL/PS also carry their own page duplex controls.
+      if(language_==OutputLanguage::PclXL) {
+        if(!text(colorPage_?"@PJL SET RENDERMODE=COLOR\r\n":"@PJL SET RENDERMODE=GRAYSCALE\r\n"))return false;
+        if(!text(dpi_==600?"@PJL SET RESOLUTION=600\r\n":"@PJL SET RESOLUTION=300\r\n"))return false;
+      }
+      if(!text(language_==OutputLanguage::PclXL?"@PJL ENTER LANGUAGE=PCLXL\r\n":"@PJL ENTER LANGUAGE=POSTSCRIPT\r\n")) return false;
+    }
+    started_=true;
+    if(language_==OutputLanguage::PclXL) {
+      // Little endian protocol class 1.1. UnitsPerMeasure, Measure, ErrorReport,
+      // BeginSession, SourceType, DataOrg, OpenDataSource.
+      return text(") HP-PCL XL;1;1;Comment ESP32 IPP\n") &&
+        xlXY(dpi_,dpi_,0x89)&&xlU8(0,0x86)&&xlU8(3,0x8f)&&xlOp(0x41)&&
+        xlU8(0,0x88)&&xlU8(1,0x82)&&xlOp(0x48);
+    }
+    if(!text("%!PS-Adobe-3.0\n%%Pages: (atend)\n%%LanguageLevel: 2\n%%EndComments\n"
+             "<< /PageSize [595.2756 841.8898] >> setpagedevice\n"
+             "currentpagedevice /Duplex known { "))return false;
+    if(!text(duplex_? "<< /Duplex true >> setpagedevice ":"<< /Duplex false >> setpagedevice "))return false;
+    if(duplex_ && !text(duplex_==2?"currentpagedevice /Tumble known { << /Tumble true >> setpagedevice } if ":"currentpagedevice /Tumble known { << /Tumble false >> setpagedevice } if "))return false;
+    return text("} if\n");
+  }
+  bool openOtherPage() {
+    // XL uses job/session units; reject a mixed-resolution XL job rather than
+    // drawing subsequent pages at an incorrect scale.
+    if(started_ && language_==OutputLanguage::PclXL && dpi_!=sessionDpi_)return fail("Mixed PCL XL resolutions unsupported");
+    if(!started_) { sessionDpi_=dpi_; if(!startOtherJob())return false; }
+    uint16_t w=width_-2*margin_,h=height_-2*margin_;
+    pageOpen_=true;
+    if(language_==OutputLanguage::PclXL) {
+      // BeginPage (portrait, A4, auto source, simplex or explicit duplex side).
+      if(!xlU8(0,0x28)||!xlU8(2,0x25)||!xlU8(1,0x26))return false;
+      if(duplex_) {
+        if(!xlU8(duplex_==1?1:0,0x35)||!xlU8(pages_&1,0x36))return false;
+      }else if(!xlU8(0,0x34))return false;
+      if(!xlOp(0x43)||!xlU8(0xcc,0x2c)||!xlOp(0x7b))return false;
+      // DeviceRGB direct pixels, or DeviceGray indexed palette [black,white].
+      if(!xlU8(colorPage_?2:1,0x03))return false;
+      if(!colorPage_) {
+        const uint8_t palette[]={0xc0,2,0xf8,0x02,0xc8,0xc0,2,0,255,0xf8,0x06};
+        if(!write(palette,sizeof(palette)))return false;
+      }
+      if(!xlOp(0x6a)||!xlXY(margin_,margin_,0x4c)||!xlOp(0x6b))return false;
+      // ColorDepth, ColorMapping, SourceWidth, SourceHeight, DestinationSize.
+      return xlU8(colorPage_?2:0,0x62)&&xlU8(colorPage_?0:1,0x64)&&
+        xlU16(w,0x6c)&&xlU16(h,0x6b)&&xlXY(w,h,0x67)&&xlOp(0xb0);
+    }
+    psTuple_=0;psTupleN_=0;psColumn_=0;
+    char cmd[650];
+    int n=snprintf(cmd,sizeof(cmd),
+      "%%%%Page: %u %u\n"
+      "gsave 18 18 translate %u 72 mul %u div %u 72 mul %u div scale\n"
+      "/%s setcolorspace\n/A85 currentfile /ASCII85Decode filter def\n/Rsrc A85 /RunLengthDecode filter def\n"
+      "<< /ImageType 1 /Width %u /Height %u /BitsPerComponent %u /Decode [%s] "
+      "/ImageMatrix [%u 0 0 -%u 0 %u] /DataSource Rsrc >> image\n",
+      unsigned(pages_+1),unsigned(pages_+1),
+      unsigned(w),unsigned(dpi_),unsigned(h),unsigned(dpi_),colorPage_?"DeviceRGB":"DeviceGray",
+      unsigned(w),unsigned(h),colorPage_?8u:1u,colorPage_?"0 1 0 1 0 1":"0 1",
+      unsigned(w),unsigned(h),unsigned(h));
+    return n>0 && size_t(n)<sizeof(cmd) && write(reinterpret_cast<const uint8_t*>(cmd),size_t(n));
+  }
+  uint32_t sessionDpi_=0;
+  bool psAscii85Group(uint32_t value,unsigned n) {
+    char out[5];
+    if(n==4 && value==0) {out[0]='z';n=0;}
+    else for(int i=4;i>=0;--i){out[i]=char(value%85+33);value/=85;}
+    unsigned length=n?n+1:1;
+    if(!write(reinterpret_cast<const uint8_t*>(out),length))return false;
+    psColumn_+=length;
+    if(psColumn_>=75){psColumn_=0;return text("\n");}
+    return true;
+  }
+  bool psAscii85(const uint8_t *p,size_t n) {
+    for(size_t i=0;i<n;++i){
+      psTuple_=(psTuple_<<8)|p[i];
+      if(++psTupleN_==4){if(!psAscii85Group(psTuple_,4))return false;psTuple_=0;psTupleN_=0;}
+    }
+    return true;
+  }
+  bool psEndRaster() {
+    const uint8_t eod=128;
+    if(!psAscii85(&eod,1))return false;
+    if(psTupleN_ && !psAscii85Group(psTuple_<<(8*(4-psTupleN_)),psTupleN_))return false;
+    psTupleN_=0;psTuple_=0;
+    return text("~>\nRsrc flushfile Rsrc closefile A85 flushfile A85 closefile\n");
+  }
+  bool otherRow(const uint8_t* p,size_t n) {
+    // RunLengthEncode / TIFF PackBits. XL rows have 4-byte alignment;
+    // encode the padding as a separate literal run, or send uncompressed
+    // if RLE is larger. Each ReadImage is one complete row.
+    size_t packed=packBits(p,n,packed_);
+    if(language_==OutputLanguage::PostScript)return psAscii85(packed_,packed);
+    size_t pad=(4-n%4)%4;
+    const uint8_t zeros[]={0,0,0};
+    uint16_t line=row_-margin_;
+    size_t compressed=packed+(pad?pad+1:0);
+    bool rle=compressed<n+pad;
+    if(!xlU16(line,0x6d)||!xlU16(1,0x63)||!xlU8(rle?1:0,0x65)||!xlOp(0xb1)||!xlData(rle?compressed:n+pad))return false;
+    if(rle) {
+      if(!write(packed_,packed))return false;
+      if(pad) {uint8_t control=uint8_t(pad-1);if(!write(&control,1)||!write(zeros,pad))return false;}
+      return true;
+    }
+    return write(p,n)&&write(zeros,pad);
+  }
   bool openPage() {
     if (urf_) {
       width_ = be32(header_ + 12); height_ = be32(header_ + 16);
@@ -363,6 +521,8 @@ class PwgRaster {
     if (pages_ && previousColor_ != colorPage_) return fail("Mixed RGB/mono pages unsupported");
     previousColor_ = colorPage_;
     if (pages_ >= 1000) return fail("Too many pages");
+    if(language_==OutputLanguage::None) return fail("No supported printer language selected");
+    if(language_!=OutputLanguage::Pcl5) return openOtherPage();
     if (!started_) {
       // HP P2015 supports PCL 5. No PDF/PostScript interpreter on the ESP32.
       const char *pjlDuplex = duplex_ == 1
@@ -373,7 +533,9 @@ class PwgRaster {
       char start[220];
       int startLen = snprintf(start, sizeof(start),
         "\033%%-12345X@PJL JOB NAME=\"IPP\"\n%s@PJL ENTER LANGUAGE=PCL\n\033E", pjlDuplex);
-      if (startLen <= 0 || !write(reinterpret_cast<const uint8_t *>(start), size_t(startLen))) return false;
+      if(usePjl_) {
+        if (startLen <= 0 || size_t(startLen)>=sizeof(start) || !write(reinterpret_cast<const uint8_t *>(start), size_t(startLen))) return false;
+      } else if(!text("\033E")) return false;
       started_ = true;
     }
     char command[180];

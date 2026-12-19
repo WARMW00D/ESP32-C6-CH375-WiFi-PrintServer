@@ -2,6 +2,7 @@
 // Read-only SNMP discovery subset (SNMPv1/v2c GET/GETNEXT/GETBULK, public).
 // No SET, no USB I/O in request handling, bounded datagrams.
 #include <stdint.h>
+#include "PrintLanguage.h"
 #include <stddef.h>
 #include <string>
 #include <vector>
@@ -35,6 +36,69 @@ inline std::string modelFromId(const char* raw) {
     from=end+1;
   }
   return {};
+}
+// Decode the printer's own IEEE 1284 CMD/COMMAND SET; no printer I/O.
+// Bare PCL does not specify a version. Absence of a token is not proof of
+// absence of support, and PCL XL is not interchangeable with PCL 5.
+struct Languages {
+  std::string declared;
+  bool pcl=false, pcl5=false, pcl5e=false, pcl5c=false, pclXL=false;
+  bool postscript=false, pjl=false, pdf=false;
+  const char* pcl5Declaration() const {
+    return pcl5 ? "declared" : pcl ? "version-unspecified" :
+           declared.empty() ? "unknown" : "not-declared";
+  }
+};
+inline std::string trimLanguage(const std::string& s) {
+  size_t start=s.find_first_not_of(" \t");
+  return start==std::string::npos ? std::string() : s.substr(start,s.find_last_not_of(" \t")-start+1);
+}
+inline std::string languageKey(const std::string& s) {
+  std::string key;
+  for(char c:s) {
+    if(c==' '||c=='\t'||c=='-'||c=='_') continue;
+    key+=c>='a'&&c<='z'?char(c-'a'+'A'):c;
+  }
+  return key;
+}
+inline Languages languagesFromId(const char* raw) {
+  Languages out; std::string id=raw?raw:"";
+  for(size_t at=0;at<id.size();) {
+    size_t end=id.find(';',at); if(end==std::string::npos) end=id.size();
+    std::string field=id.substr(at,end-at); at=end+1;
+    size_t colon=field.find(':'); if(colon==std::string::npos) continue;
+    std::string key=languageKey(field.substr(0,colon));
+    if(key!="CMD"&&key!="COMMANDSET") continue;
+    for(size_t pos=colon+1;pos<field.size();) {
+      size_t comma=field.find(',',pos); if(comma==std::string::npos) comma=field.size();
+      std::string token=trimLanguage(field.substr(pos,comma-pos));pos=comma+1;
+      if(token.empty()) continue;
+      if(!out.declared.empty()) out.declared+=", ";
+      out.declared+=token;
+      std::string k=languageKey(token);
+      if(k=="PCL") out.pcl=true;
+      else if(k=="PCL5"||k=="PCL5E"||k=="PCL5C") {
+        out.pcl5=true; out.pcl5e|=k=="PCL5E"; out.pcl5c|=k=="PCL5C";
+      } else if(k=="PCLXL"||k=="PCL6"||k=="PCL6XL") out.pclXL=true;
+      else if(k=="PS"||k=="PS2"||k=="PS3"||k=="POSTSCRIPT"||k=="POSTSCRIPT2"||k=="POSTSCRIPT3"||k=="BR-SCRIPT3"||k=="BRSCRIPT3") out.postscript=true;
+      else if(k=="PJL") out.pjl=true;
+      else if(k=="PDF") out.pdf=true;
+    }
+  }
+  return out;
+}
+// Explicit override is available on every printer; Auto never guesses an
+// entirely absent/unsupported command set. Bare PCL is a legacy PCL 5
+// candidate (version unspecified), not evidence of PCL XL.
+inline mobileprint::OutputLanguage selectOutputLanguage(const Languages& caps, const char* selection) {
+  using mobileprint::OutputLanguage;
+  if(selection && strcmp(selection,"pcl5")==0) return OutputLanguage::Pcl5;
+  if(selection && strcmp(selection,"pcl6")==0) return OutputLanguage::PclXL;
+  if(selection && strcmp(selection,"ps")==0) return OutputLanguage::PostScript;
+  if(caps.pcl5 || caps.pcl) return OutputLanguage::Pcl5;
+  if(caps.pclXL) return OutputLanguage::PclXL;
+  if(caps.postscript) return OutputLanguage::PostScript;
+  return OutputLanguage::None;
 }
 using Bytes=std::vector<uint8_t>;
 using Oid=std::vector<uint32_t>;

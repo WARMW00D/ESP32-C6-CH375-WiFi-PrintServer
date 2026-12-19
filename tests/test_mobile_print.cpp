@@ -109,6 +109,30 @@ int main(int argc,char **argv){
     assert(deviceId(raw.data(),raw.size())==text);
     assert(modelFromId(text)=="CP2025");assert(modelFromId("MFG:HP;MODEL: HP Color LaserJet CP2025 ;")=="HP Color LaserJet CP2025");
     assert(deviceId(raw.data(),raw.size()-1).empty());
+    // Language declaration is exact, case-insensitive, and does not infer PCL 5 from PCL XL.
+    auto caps=languagesFromId("MFG:Hewlett-Packard;CMD:PJL,PML,PCLXL,POSTSCRIPT,PCL;MDL:HP Color LaserJet CP2025;");
+    assert(caps.declared=="PJL, PML, PCLXL, POSTSCRIPT, PCL");
+    assert(caps.pcl && caps.pclXL && caps.postscript && caps.pjl && !caps.pcl5);
+    assert(std::string(caps.pcl5Declaration())=="version-unspecified");
+    caps=languagesFromId("MFG:Brother;COMMAND SET: pcl5e, PCL 5c, PCL 6, BR-Script3, PDF;MDL:test;");
+    assert(caps.pcl5 && caps.pcl5e && caps.pcl5c && caps.pclXL && caps.postscript && caps.pdf);
+    assert(std::string(caps.pcl5Declaration())=="declared");
+    caps=languagesFromId("MFG:test;MDL:PCL5;CMD:PCLXL,PS3,PCL5XYZ;");
+    assert(!caps.pcl && !caps.pcl5 && caps.pclXL && caps.postscript);
+    assert(std::string(caps.pcl5Declaration())=="not-declared");
+    caps=languagesFromId("MFG:test;MDL:test;");
+    assert(caps.declared.empty() && std::string(caps.pcl5Declaration())=="unknown");
+    caps=languagesFromId("CMD: PCL5 , , XPS");
+    assert(caps.pcl5 && caps.declared=="PCL5, XPS");
+
+    assert(selectOutputLanguage(languagesFromId("CMD:PCL5,PCLXL,POSTSCRIPT;"),"auto")==OutputLanguage::Pcl5);
+    assert(selectOutputLanguage(languagesFromId("CMD:PCL,PCLXL,POSTSCRIPT;"),"auto")==OutputLanguage::Pcl5);
+    assert(selectOutputLanguage(languagesFromId("CMD:PCLXL,POSTSCRIPT;"),"auto")==OutputLanguage::PclXL);
+    assert(selectOutputLanguage(languagesFromId("CMD:POSTSCRIPT;"),"auto")==OutputLanguage::PostScript);
+    assert(selectOutputLanguage(languagesFromId("CMD:XPS;"),"auto")==OutputLanguage::None);
+    assert(selectOutputLanguage(languagesFromId(""),"auto")==OutputLanguage::None);
+    assert(selectOutputLanguage(languagesFromId("CMD:PCL5;"),"ps")==OutputLanguage::PostScript);
+    assert(selectOutputLanguage(languagesFromId(""),"pcl6")==OutputLanguage::PclXL);
     const Oid key={1,3,6,1,4,1,2699,1,2,1,2,1,1,3,1};
     auto query=[&](uint8_t op,const Oid& k,uint8_t ver){
       Bytes pair=oid(k);append(pair,tlv(5,{}));
@@ -237,5 +261,20 @@ int main(int argc,char **argv){
   printed.clear();query=send(r.bytes,true,true);run(server,query);assert(responseStatus(*query)==Ok&&!server.busy());
   pcl.assign(printed.begin(),printed.end());assert(pcl.find(std::string("\x1b*v6W\0\3\0\10\10\10",11))!=pcl.npos);
   server.configure(false,false,false,"HP LaserJet");r=request(ValidateJob);r.text(0x49,"document-format","image/urf");r.end();query=send(r.bytes);run(server,query);assert(responseStatus(*query)==FormatUnsupported);
-  std::cout<<"PWG decoder, URF RGB, IPP codec, HTTP framing and job lifecycle tests passed\n";
+  // Language choice reaches the IPP job path, not only the UI.
+  for(auto language:{OutputLanguage::PclXL,OutputLanguage::PostScript}){
+    server.configure(true,true,false,"Printer","",language,false);
+    printed.clear();query=send(printBody(),true);run(server,query);assert(responseStatus(*query)==Ok&&!server.busy());
+    std::string stream(printed.begin(),printed.end());
+    assert(stream.find(language==OutputLanguage::PclXL?") HP-PCL XL":"%!PS-Adobe-3.0")==0);
+    assert(stream.find("@PJL")==stream.npos);
+    r=request(PrintJob);r.text(0x49,"document-format","image/urf");r.group(2);r.text(0x44,"print-color-mode","color");r.end();
+    v=makeUrf(true);r.bytes.insert(r.bytes.end(),v.begin(),v.end());
+    printed.clear();query=send(r.bytes,true,true);run(server,query);assert(responseStatus(*query)==Ok&&!server.busy());
+    stream.assign(printed.begin(),printed.end());assert(stream.find(language==OutputLanguage::PclXL?") HP-PCL XL":"%!PS-Adobe-3.0")==0);
+  }
+  server.configure(true,false,false,"Printer","CMD:XPS;",OutputLanguage::None,false);
+  printed.clear();query=send(printBody());run(server,query);assert(responseStatus(*query)==ServiceUnavailable&&printed.empty()&&!server.busy());
+  r=request(GetPrinterAttributes);r.end();query=send(r.bytes);run(server,query);assert(responseStatus(*query)==Ok);
+  std::cout<<"PWG/URF, PCL5/PCL XL/PS selection and output, IPP codec, HTTP framing and job lifecycle tests passed\n";
 }
