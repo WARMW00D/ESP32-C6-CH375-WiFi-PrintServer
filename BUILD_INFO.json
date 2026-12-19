@@ -7,11 +7,11 @@
       "commit": "d514fc3beae85dd4c2b19781b93faa47bd6e996f"
     }
   },
-  "scope": "Experimental IPP AirPrint URF and PWG -> PCL 5 RGB/mono / A4 300/600 dpi / CH375 USB bridge / one copy",
+  "scope": "Experimental IPP AirPrint URF and PWG -> PCL 5 RGB/mono / A4 300/600 dpi / CH375 USB bridge / one copy; quiet USB GET_PORT_STATUS + manual PJL",
   "hardware_tested": false,
-  "version": "V0.2.0",
+  "version": "V0.2.1",
   "maintenance": "experimental-test-branch",
   "firmware_binaries_included": false,
   "latest_firmware_build_verified": false,
-  "verification": "Shared decoder and IPP host tests passed (ASan/UBSan); two real PDF-derived URF files processed. S3 parent tested physically; C6 firmware build and hardware pending."
+  "verification": "Shared decoder and IPP host tests passed (ASan/UBSan); two real PDF-derived URF files processed. S3 parent tested physically; C6 firmware build and hardware pending. Quiet status change source-reviewed; Arduino compilation and device test pending."
 }
