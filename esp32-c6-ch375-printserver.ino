@@ -1,5 +1,5 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (V0.2.0) — WiFi принт-сервер:
+//  esp32-c6-ch375-printserver.ino  (V0.2.1) — WiFi принт-сервер:
 //  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
 //  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
 //  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
@@ -626,7 +626,9 @@ uint16_t printerOutMaxPacket = 64;
 uint8_t printerInEndpoint = 0;
 bool printerHasInEndpoint = false;
 
-int printerStatusCode = -1;
+int printerStatusCode = -1; // last explicit PJL code, not USB status
+int usbPortStatus = -1;
+uint8_t printerInterfaceNumber = 0, printerInterfaceClass = 0;
 String printerStatusDisplay = "";
 bool printerStatusOnline = false;
 unsigned long lastPjlPollMs = 0;
@@ -761,6 +763,7 @@ bool initPrinter(bool verbose = true) {
   if (ch375GetStringDescriptor(devDesc.iManufacturer, strBuf, sizeof(strBuf))) printerManufacturer = strBuf;
   else printerManufacturer = (devDesc.idVendor == 0x03F0) ? "Hewlett-Packard" : "";
   if (ch375GetStringDescriptor(devDesc.iProduct, strBuf, sizeof(strBuf))) printerModel = strBuf;
+  else if (devDesc.idVendor == 0x03F0 && devDesc.idProduct == 0x5217) printerModel = "HP Color LaserJet CP2025";
   else printerModel = (devDesc.idVendor == 0x03F0 && devDesc.idProduct == 0x3817) ? "HP LaserJet P2015 Series" : "";
   if (ch375GetStringDescriptor(devDesc.iSerialNumber, strBuf, sizeof(strBuf))) printerSerial = strBuf;
   else printerSerial = "";
@@ -781,6 +784,8 @@ bool initPrinter(bool verbose = true) {
     return false;
   }
 
+  printerInterfaceNumber = cfgDesc.interface.bInterfaceNumber;
+  printerInterfaceClass = cfgDesc.interface.bInterfaceClass;
   if (!findBulkOutEndpoint(cfgDesc, &printerOutEndpoint, &printerOutMaxPacket)) {
     if (verbose) Serial.println("[USB] Не найден bulk OUT эндпоинт.");
     return false;
@@ -804,6 +809,7 @@ void markPrinterDisconnected() {
   printerReady = false;
   printerHasInEndpoint = false;
   printerStatusCode = -1;
+  usbPortStatus = -1;
   printerStatusDisplay = "";
   printerStatusOnline = false;
   printerManufacturer = ""; printerModel = ""; printerSerial = ""; printerUsbAddress = 0;
@@ -951,8 +957,8 @@ void recomputeIdleLedState() {
   if (!printerReady) { currentLedState = LED_STATE_WAITING_PRINTER; return; }
   // CP2025 10003/10023 are normal initialization/printing states.
   // Unknown/unavailable codes remain informational warnings only.
-  if (printerHasInEndpoint && !pjlStatusIsReady(printerStatusCode)) { currentLedState = LED_STATE_PRINTER_ERROR; return; }
-  currentLedState = (printerStatusCode == 10003 || printerStatusCode == 10023) ? LED_STATE_PRINTING : LED_STATE_IDLE_READY;
+  if (usbPortStatus >= 0 && (usbPortStatus & 0x38) != 0x18) { currentLedState = LED_STATE_PRINTER_ERROR; return; }
+  currentLedState = LED_STATE_IDLE_READY;
 }
 
 // Принтер готов принять новое задание: аппаратно на связи и не занят
@@ -960,7 +966,7 @@ void recomputeIdleLedState() {
 // принтеры без ответа на @PJL INFO STATUS иначе не печатали бы никогда.
 // Статус информационный — для LED и дашборда.
 bool printerCanAcceptJob() {
-  return printerReady && !jobInProgress && !mobileIpp.busy();
+  return printerReady && !jobInProgress && !mobileIpp.busy() && (usbPortStatus < 0 || (usbPortStatus & 0x38) == 0x18);
 }
 
 // ==================== PJL: ОПРОС СТАТУСА ПРИНТЕРА ====================
@@ -1010,79 +1016,58 @@ bool queryPrinterModelViaPjl() {
 int lastLoggedPjlCode = -999;
 String lastLoggedPjlDisplay = "\x01"; // заведомо непохоже на реальный DISPLAY
 
+// USB Printer Class GET_PORT_STATUS (EP0 control IN).
+// The CH375 sets toggles per transaction; bulk toggle variables stay unchanged.
+bool ch375GetPrinterPortStatus(uint8_t &raw) {
+  if (printerInterfaceClass != 7) return false;
+  const uint8_t setup[8] = {0xA1, 0x01, 0, 0, printerInterfaceNumber, 0, 1, 0};
+  ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7, false);
+  ch375WrUsbData(setup, sizeof(setup));
+  if (!ch375IssueToken(0, USB_PID_SETUP, 300)) return false;
+  ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP6, true);
+  if (!ch375IssueToken(0, USB_PID_IN, 300)) return false;
+  uint8_t got = ch375RdUsbDataInto(&raw, 1);
+  ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7, true);
+  ch375WrUsbData(nullptr, 0);
+  return ch375IssueToken(0, USB_PID_OUT, 300) && got == 1;
+}
+
 void pollPrinterStatus() {
-  if (!printerReady || !printerHasInEndpoint || jobInProgress || mobileIpp.busy()) return;
-  // Every query is a real USB job for the printer (its lamp blinks) and holds
-  // the bus; 10 s is enough for the dashboard and the LED.
-  if (millis() - lastPjlPollMs < 10000) return;
+  if (!printerReady || jobInProgress || mobileIpp.busy()) return;
+  if (millis() - lastPjlPollMs < 5000) return;
   lastPjlPollMs = millis();
-
-  // Модель по @PJL INFO ID — только если USB Product string нет (напр. у
-  // HP CP2025) и остались попытки; занимает этот 10-секундный слот опроса.
-  if (printerModel.length() == 0 && pjlModelProbesLeft > 0) {
-    pjlModelProbesLeft--;
-    if (queryPrinterModelViaPjl()) {
-      Serial.printf("[PJL] Модель по @PJL INFO ID: \"%s\"\n", printerModel.c_str());
-    }
-    return;
+  uint8_t raw = 0;
+  bool ok = ch375GetPrinterPortStatus(raw);
+  int state = ok ? raw : -1;
+  printerStatusOnline = ok && (raw & 0x10);
+  if (state != usbPortStatus || printerStatusDisplay.length() == 0) {
+    usbPortStatus = state;
+    if (ok) {
+      char msg[100];
+      snprintf(msg, sizeof(msg), "USB GET_PORT_STATUS=0x%02X | selected=%u | no_error=%u | paper_empty=%u",
+               unsigned(raw), unsigned(!!(raw & 0x10)), unsigned(!!(raw & 0x08)), unsigned(!!(raw & 0x20)));
+      printerStatusDisplay = msg;
+    } else printerStatusDisplay = "USB GET_PORT_STATUS unavailable (attached; status unknown)";
+    Serial.println(printerStatusDisplay);
   }
+  recomputeIdleLedState();
+}
 
+// Explicit diagnostic only; PJL sends bulk print data and may wake the printer.
+bool queryManualPjl(String &response) {
+  if (!printerReady || !printerHasInEndpoint || jobInProgress || mobileIpp.busy()) return false;
   const char query[] = "\x1B%-12345X@PJL INFO STATUS\n\x1B%-12345X";
-  if (!sendToPrinter((const uint8_t *)query, sizeof(query) - 1)) return;
-
-  String response;
+  if (!sendToPrinter((const uint8_t *)query, sizeof(query) - 1)) return false;
   unsigned long start = millis();
   uint8_t buf[64];
   while (millis() - start < 2000) {
     uint8_t got = 0;
     if (!ch375DoBulkInTransfer(printerInEndpoint, buf, sizeof(buf), &got, 250)) break;
-    if (got == 0) break;
+    if (!got) break;
     for (uint8_t i = 0; i < got; i++) response += (char)buf[i];
-    // A PJL reply ends with a form feed (0x0C). Stop there, so no tail is left
-    // in the printer to be read as the start of the next reply.
-    if (response.indexOf('\f') >= 0) break;
-    // Fallback for printers without the trailing form feed.
-    if (got < sizeof(buf) && response.indexOf("ONLINE=") >= 0) break;
+    if (response.indexOf('\f') >= 0 || (got < sizeof(buf) && response.indexOf("ONLINE=") >= 0)) break;
   }
-
-  if (response.length() == 0) {
-    printerStatusCode = -1; // отсутствие ответа тоже считается проблемой, не оставляем старый статус
-    if (lastLoggedPjlCode != printerStatusCode) {
-      lastLoggedPjlCode = printerStatusCode;
-      Serial.println("[PJL] Нет ответа на @PJL INFO STATUS — статус не определён.");
-    }
-    recomputeIdleLedState();
-    return;
-  }
-
-  int codeIdx = response.indexOf("CODE=");
-  if (codeIdx < 0) {
-    // Не STATUS-ответ — остаток чужого запроса (например, хвост @PJL INFO
-    // ID). Молча пропускаем: статус не меняем и проблему не рисуем.
-    return;
-  }
-  printerStatusCode = response.substring(codeIdx + 5).toInt();
-  int dispIdx = response.indexOf("DISPLAY=\"");
-  if (dispIdx >= 0) {
-    int endQuote = response.indexOf('"', dispIdx + 9);
-    if (endQuote > dispIdx) printerStatusDisplay = response.substring(dispIdx + 9, endQuote);
-  }
-  printerStatusOnline = response.indexOf("ONLINE=TRUE") >= 0;
-  recomputeIdleLedState();
-
-  static String lastLoggedDisplay = "\x01"; // заведомо непохоже на реальный DISPLAY
-  bool changed = (printerStatusCode != lastLoggedPjlCode) || (printerStatusDisplay != lastLoggedDisplay);
-  if (changed) {
-    lastLoggedPjlCode = printerStatusCode;
-    lastLoggedDisplay = printerStatusDisplay;
-    if (pjlStatusIsReady(printerStatusCode)) {
-      Serial.printf("[PJL] CODE=%d -> в норме | Сырой ответ (%u байт): %s\n",
-                    printerStatusCode, response.length(), response.c_str());
-    } else {
-      Serial.printf("[PJL] CODE=%d -> ЕСТЬ ПРОБЛЕМА | Сырой ответ (%u байт): %s\n",
-                    printerStatusCode, response.length(), response.c_str());
-    }
-  }
+  return response.length() > 0;
 }
 
 // ==================== КНОПКА СБРОСА ====================
@@ -1268,9 +1253,9 @@ void oledUpdate() {
   text += String("Printer: ") + (printerReady ? "ready" : "off") + "\n";
   // Never print the raw PJL DISPLAY string: it may contain Cyrillic,
   // which the built-in Adafruit_GFX font cannot render.
-  if (printerReady && printerHasInEndpoint) {
-    if (pjlStatusIsReady(printerStatusCode)) text += "Status: READY\n";
-    else if (printerStatusCode < 0) text += "Status: UNKNOWN\n";
+  if (printerReady) {
+    if (usbPortStatus < 0) text += "Status: UNKNOWN\n";
+    else if ((usbPortStatus & 0x38) == 0x18) text += "Status: READY\n";
     else text += "Status: ERROR\n";
   }
   // The 128x32 OLED fits four lines at text size 1.
@@ -1578,13 +1563,13 @@ function refresh(){
     lastIp = j.ip; lastModel = j.model || lastModel;
     document.getElementById('subtitle').textContent = d.subtitle + ' · ' + j.ip;
 
-    document.getElementById('v_pStatus').innerHTML = j.printerReady
+    document.getElementById('v_pStatus').innerHTML = j.printerReady && (j.usbPortStatus < 0 || (j.usbPortStatus & 56) === 24)
       ? '<span class="pill ok">'+d.ready+'</span>' : '<span class="pill bad">'+d.notready+'</span>';
     document.getElementById('v_manufacturer').textContent = j.manufacturer || '-';
     document.getElementById('v_model').textContent = j.model || '-';
     document.getElementById('v_serial').textContent = j.serial || '-';
     document.getElementById('v_pjlRaw').textContent = j.printerReady
-      ? '@PJL INFO STATUS\nCODE=' + j.printerStatusCode + '\nDISPLAY="' + j.printerStatus + '"\nONLINE=' + (j.printerOnline ? 'TRUE' : 'FALSE')
+      ? j.printerStatus
       : '';
 
     document.getElementById('v_uStatus').innerHTML = j.printerReady
@@ -1793,7 +1778,9 @@ void handleAirPrintSettings() {
     page += strcmp(v,"auto")==0 ? "Auto / Авто" : strcmp(v,"off")==0 ? "Off / Нет" : "On / Есть";
     page += "</option>";
   }
-  page += "</select></label><button>Save / Сохранить</button></form></html>";
+  page += "</select></label><button>Save / Сохранить</button></form>"
+    "<h2>Printer diagnostics / Диагностика</h2><p>USB status is polled automatically. PJL can wake the printer.</p>"
+    "<form action='/printer-pjl' method='POST'><button>PJL status / Опросить PJL</button></form></html>";
   configServer.send(200, "text/html; charset=utf-8", page);
 }
 
@@ -1809,6 +1796,19 @@ void handleAirPrintSave() {
   prefs.putBool("air", airprintEnabled); prefs.putString("profile", p); prefs.putString("duplex", d); prefs.end();
   refreshMobilePrintProfile();
   configServer.sendHeader("Location", "/airprint"); configServer.send(303);
+}
+
+void handleManualPjlStatus() {
+  if (!checkPost()) return;
+  if (!printerReady || jobInProgress || mobileIpp.busy()) {
+    configServer.send(409, "text/plain", "Printer unavailable or print job active"); return;
+  }
+  if (printerModel.length() == 0) queryPrinterModelViaPjl();
+  String response;
+  if (!queryManualPjl(response)) {
+    configServer.send(503, "text/plain", "PJL response unavailable"); return;
+  }
+  configServer.send(200, "text/plain; charset=utf-8", response);
 }
 
 void handleApiStatus() {
@@ -1832,6 +1832,7 @@ void handleApiStatus() {
   json += "\"packetSize\":" + String(printerReady ? printerOutMaxPacket : 0) + ",";
   json += "\"printerStatus\":\"" + jsonEscape(printerStatusDisplay) + "\",";
   json += "\"printerStatusCode\":" + String(printerStatusCode) + ",";
+  json += "\"usbPortStatus\":" + String(usbPortStatus) + ",";
   json += "\"printerOnline\":" + String(printerStatusOnline ? "true" : "false") + ",";
   json += "\"totalJobs\":" + String(totalJobsPrinted) + ",";
   json += "\"totalBytes\":" + String(totalBytesPrinted) + ",";
@@ -1889,6 +1890,7 @@ void webPortalBegin() {
   configServer.on("/api/status", HTTP_GET, handleApiStatus);
   configServer.on("/airprint", HTTP_GET, handleAirPrintSettings);
   configServer.on("/airprint", HTTP_POST, handleAirPrintSave);
+  configServer.on("/printer-pjl", HTTP_POST, handleManualPjlStatus);
   configServer.on("/description.xml", HTTP_GET, handleDescriptionXml);
   configServer.on("/portal-password", HTTP_POST, handleSetPortalPassword);
   configServer.on("/reset-wifi", HTTP_POST, handleResetWifi);
@@ -2239,7 +2241,7 @@ void serveLprClients() {
 }
 
 bool mobileWrite(const uint8_t *data, size_t len) { return sendToPrinter(data, len); }
-bool mobileReady() { return printerReady && !jobInProgress; }
+bool mobileReady() { return printerReady && !jobInProgress && (usbPortStatus < 0 || (usbPortStatus & 0x38) == 0x18); }
 bool mobileFlush() {
   return printerReady && ch375DoBulkOutTransfer(printerOutEndpoint, nullptr, 0);
 }
