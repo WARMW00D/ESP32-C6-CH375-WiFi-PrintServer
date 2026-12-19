@@ -1,3 +1,8 @@
+## V0.2.2 (experimental)
+- Enable CH375_FAST_BUS by default; retain existing bus timing.
+- Adaptive PCL Mode 2/3 color raster and USB/IPP transfer statistics.
+- Host regression and color raster byte comparison passed; target compilation and physical test pending.
+
 # V0.2.1 (experimental)
 
 - Replace automatic PJL bulk queries with USB Printer Class GET_PORT_STATUS via CH375 EP0; manual PJL diagnostic in portal.
