@@ -6,7 +6,7 @@
 
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
-## Status — V0.2.16
+## Status — V0.2.17
 
 [Mode 3 benchmark and compatibility checks](FAST_BUS_TEST.md).
 
@@ -121,7 +121,7 @@ Read the current printer identity without reflashing: `python tools/printer_lang
 
 On the AirPrint / IPP settings page select Auto, PCL 5, PCL XL or PostScript independently of printer manufacturer. The selected language is shown on that page, in `/api/status` (`ippOutputLanguage`, `ippLanguageSetting`) and in the job log. Choose color/duplex manually when autodetection is incomplete. Auto does not perform test printing; unsupported/unknown languages stop IPP jobs without sending printer data.
 
-PCL 5 unchanged: adaptive Mode 2/3 (RGB), Mode 2 (monochrome). PCL XL class 1.1 uses per-row RLE or uncompressed data, PostScript Level 2 uses RunLengthDecode/ASCII85. All stream rows with bounded memory. PCL XL jobs must use a consistent resolution; C6 0.2.7 was built and physically tested by WARMW00D on a USB HP Color LaserJet CP2025: all three IPP output languages produced matching color pages at 600 dpi. Other devices, duplex and Apple clients still require validation. PCL XL and PS may be substantially slower than PCL 5 for color images. RAW 9100 / LPR 515 are unchanged.
+PCL 5 unchanged: adaptive Mode 2/3 (RGB), Mode 2 (monochrome). PCL XL class 1.1 uses per-row RLE or uncompressed data, PostScript Level 2 uses RunLengthDecode/ASCII85. All stream rows with bounded memory. PCL XL jobs must use a consistent resolution; C6 0.2.7 was built and physically tested by WARMW00D on a USB color laser printer: all three IPP output languages produced matching color pages at 600 dpi. Other devices, duplex and Apple clients still require validation. PCL XL and PS may be substantially slower than PCL 5 for color images. RAW 9100 / LPR 515 are unchanged.
 
 To test a new encoder, select its language in the portal and run `python tools/airprint_pdf.py BOARD_IP test.pdf --dpi 600`; add `--color` for RGB. Repeat for each language. The native RAW test `tools/printer_language_smoke.py` verifies printer language support but does not exercise IPP encoders. Host tests: `bash tests/run.sh` and `bash tests/run_raster_languages.sh` (Ghostscript optional for PS interpreter check).
 
@@ -142,9 +142,9 @@ Windows may identify a Standard TCP/IP port as **Generic Network Card**, even th
 2. Select Standard TCP/IP Port, protocol **RAW**, port **9100**. Generic Network Card is acceptable.
 3. Choose the **manufacturer and exact printer model** (or a compatible driver recommended by the manufacturer). If the driver is missing, install a compatible signed driver from Windows Update or the printer manufacturer's website. Select a printer language supported by the actual device.
 4. For an existing RAW queue, change the driver in Printer properties → Advanced → Driver. Verify that the port remains RAW 9100.
-5. The manufacturer's driver generates printer-ready data in the language supported by the printer, and the bridge forwards those bytes unchanged. Do **not** replace the Microsoft IPP Class Driver on an existing IPP queue with a conventional manufacturer driver; create a separate RAW 9100 queue instead. SNMP community is `public` (read-only); if Windows incorrectly reports offline, disable SNMP status monitoring in the port settings.
+5. The manufacturer's driver generates printer-ready data in the language supported by the printer, and the bridge forwards those bytes unchanged. Do **not** replace the Microsoft IPP Class Driver on an existing IPP queue with a conventional manufacturer driver; create a separate RAW 9100 queue instead. Keep **SNMP Status Enabled** checked in the port settings: community `public` (read-only), device index `1`. Disable it only if Windows incorrectly reports the printer offline.
 
-Automatic OEM-driver selection is not guaranteed. The Microsoft IPP driver installation and PWG Raster printing were verified on C6; the HP CP202X PS driver was selectable manually as a test example (successful printing through that standalone RAW queue has not been confirmed). Replacing the driver on an IPP queue with HP CP202X PS was tested and failed; use a separate RAW 9100 queue instead. Android Default Print Service and HP print plugin printing were verified; HP plugin printer-info retrieval still fails. The PPM port-count type has been corrected: a Windows TCP/IP capture on S3 1.3.6 confirmed successful discovery of RAW 9100, the actual IEEE 1284 Device ID and ready status. OEM auto-selection still did not occur; the driver can be selected manually. A future comparison with a real network printer may clarify driver matching.
+Automatic OEM-driver selection is not guaranteed. The Microsoft IPP driver installation and PWG Raster printing were verified on C6; a model-specific manufacturer driver could be selected manually, but replacing the IPP driver with it failed. Use a separate RAW 9100 queue. Android Default Print Service and HP print plugin printing were verified; HP plugin printer-info retrieval still fails. The PPM port-count type has been corrected: a Windows TCP/IP capture on S3 1.3.6 confirmed successful discovery of RAW 9100, the actual IEEE 1284 Device ID and ready status. OEM auto-selection still did not occur; the driver can be selected manually. A future comparison with a real network printer may clarify driver matching.
 
 ### Test PDF and debug option
 

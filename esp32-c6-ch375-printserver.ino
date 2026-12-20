@@ -1650,7 +1650,7 @@ button.wide{margin-top:10px;width:100%;padding:10px;background:#3b82f6;color:#ff
 <script>
 const dict = {
   en: {
-    androidSteps: ["Connect the phone to the same Wi-Fi network or the ESP32 access point.", "Search Android settings for Printing and enable the Default Print Service or Mopria Print Service.", "Open a document → Print → <b>{model}</b>. If discovery fails, add the printer by IP: <b>{ip}</b>.", "Choose A4, monochrome, one copy and one-sided printing. Server resolution is 600 dpi (300 dpi also supported).", "Experimental Android support: phone testing required. AirPrint is experimental; use iOS Print on the same Wi-Fi. Bluetooth is not supported."],
+    androidSteps: ["Connect the phone to the same Wi-Fi network or the ESP32 access point.", "Search Android settings for Printing and enable the Default Print Service or Mopria Print Service.", "Open a document → Print → <b>{model}</b>. If discovery fails, add the printer by IP: <b>{ip}</b>.", "Choose A4, color or monochrome according to the printer capabilities, one copy and one-sided printing. Resolution: 300 or 600 dpi.", "For AirPrint, select the printer in iOS Print. Printing on Apple devices has not yet been verified. Bluetooth is not supported."],
     title:"ESP32 Print Server", subtitle:"WiFi → USB bridge", printerCard:"Printer",
     status:"Status", manufacturer:"Manufacturer", model:"Model", serial:"Serial number", languages:"Languages (CMD)", ippLanguage:"IPP output",
     usbCard:"USB Connection", status2:"Status", devAddr:"Device address", bulkOut:"Bulk OUT",
@@ -1664,26 +1664,26 @@ const dict = {
     footnote:"Both protocols (Raw and LPR) work at the same time on this board — there is no difference in print quality.",
     ready:"Ready", notready:"Not ready", connected:"Connected", disconnected:"Disconnected",
     winSteps:[
-      "First install the official driver for <b>{model}</b>",
+      "First install the official driver for your printer.",
       "Settings → Bluetooth & devices → Printers & scanners → <b>Add device</b>",
       "Click <b>\"Add manually\"</b> → <b>\"Add a printer using a TCP/IP address or hostname\"</b>",
       "Device type — <b>TCP/IP Device</b>, hostname/IP — <b>{ip}</b>",
-      "Protocol — either <b>HP Jetdirect - Socket</b> (Raw, 9100) or <b>LPD</b> (LPR, 515)",
+      "Protocol — <b>RAW</b> (port 9100) or <b>LPR</b> (port 515, any queue name)",
       "If Windows won't let you pick LPR directly — add it via \"Special\", protocol LPR",
-      "SNMP community: <b>public</b> (read-only). Disable status monitoring if the Windows port reports offline incorrectly.",
-      "For the driver, pick the already-installed <b>{model}</b>"
+      "<b>Leave SNMP status enabled.</b> Community: <b>public</b>; device index: <b>1</b>. Disable only if Windows incorrectly reports the printer offline.",
+      "Select the driver matching <b>your printer model</b> (or a compatible driver recommended by the manufacturer)."
     ],
     macSteps:[
-      "First install the official driver for <b>{model}</b>",
+      "First install the official driver for your printer.",
       "System Settings → Printers & Scanners → <b>Add Printer</b>",
       "Switch to the <b>IP</b> tab",
       "Protocol — <b>HP Jetdirect - Socket</b> (Raw, 9100) or <b>LPD</b> (LPR, 515)",
       "Address — <b>{ip}</b>; for LPD, type any name into the \"Queue\" field",
-      "Under Use, pick <b>Select Software</b> → find <b>{model}</b>"
+      "Under Use, pick <b>Select Software</b> → find the driver matching your printer model."
     ]
   },
   ru: {
-    androidSteps: ["Подключите телефон к той же Wi-Fi сети или точке доступа ESP32.", "В настройках Android найдите «Печать» и включите стандартную службу печати или Mopria Print Service.", "Откройте документ → Печать → <b>{model}</b>. Если принтер не найден, добавьте его по IP: <b>{ip}</b>.", "Выберите A4, чёрно-белую печать, один экземпляр и одностороннюю печать. Разрешение сервера — 600 dpi (300 dpi also supported).", "Экспериментальная поддержка Android: требуется проверка на телефоне. AirPrint экспериментальный; Bluetooth не поддерживается."],
+    androidSteps: ["Подключите телефон к той же Wi-Fi сети или точке доступа ESP32.", "В настройках Android найдите «Печать» и включите стандартную службу печати или Mopria Print Service.", "Откройте документ → Печать → <b>{model}</b>. Если принтер не найден, добавьте его по IP: <b>{ip}</b>.", "Выберите A4, цветную или чёрно-белую печать по возможностям принтера, один экземпляр и одностороннюю печать. Разрешение — 300 или 600 dpi.", "Для AirPrint выберите принтер в меню «Печать» iOS. Печать на устройствах Apple пока не проверена. Bluetooth не поддерживается."],
     title:"ESP32 Print Server", subtitle:"WiFi → USB мост", printerCard:"Принтер",
     status:"Статус", manufacturer:"Производитель", model:"Модель", serial:"Серийный номер", languages:"Языки (CMD)", ippLanguage:"Язык IPP",
     usbCard:"USB-подключение", status2:"Статус", devAddr:"Адрес устройства", bulkOut:"Bulk OUT",
@@ -1697,27 +1697,27 @@ const dict = {
     footnote:"Оба протокола (Raw и LPR) работают на этой плате одновременно — разницы в качестве печати нет.",
     ready:"Готов", notready:"Не готов", connected:"Подключен", disconnected:"Отключен",
     winSteps:[
-      "Сначала установите официальный драйвер для <b>{model}</b>",
+      "Сначала установите официальный драйвер для вашего принтера.",
       "Параметры → Bluetooth и устройства → Принтеры и сканеры → <b>Добавить устройство</b>",
       "Нажмите <b>«Добавить вручную»</b> → <b>«Добавить принтер по TCP/IP-адресу или имени узла»</b>",
       "Тип устройства — <b>Устройство TCP/IP</b>, имя узла/IP — <b>{ip}</b>",
-      "Протокол — либо <b>HP Jetdirect - Socket</b> (Raw, 9100), либо <b>LPD</b> (LPR, 515)",
+      "Протокол — <b>RAW</b> (порт 9100) или <b>LPR</b> (порт 515, любое имя очереди)",
       "Если Windows не даёт выбрать LPR напрямую — добавьте через «Особый», протокол LPR",
-      "SNMP community: <b>public</b> (только чтение). Если Windows ошибочно показывает «Не в сети», отключите опрос состояния.",
-      "В качестве драйвера выберите уже установленный <b>{model}</b>"
+      "<b>Оставьте опрос состояния SNMP включённым.</b> Community: <b>public</b>; индекс устройства: <b>1</b>. Отключайте только если Windows ошибочно показывает «Не в сети».",
+      "Выберите драйвер, соответствующий <b>модели вашего принтера</b> (или совместимый драйвер, рекомендованный производителем)."
     ],
     macSteps:[
-      "Сначала установите официальный драйвер для <b>{model}</b>",
+      "Сначала установите официальный драйвер для вашего принтера.",
       "Системные настройки → Принтеры и сканеры → <b>Добавить принтер</b>",
       "Перейдите на вкладку <b>IP</b>",
       "Протокол — <b>HP Jetdirect - Socket</b> (Raw, 9100) или <b>LPD</b> (LPR, 515)",
       "Адрес — <b>{ip}</b>; для LPD впишите любое имя в поле «Очередь»",
-      "В поле «Использовать» выберите <b>«Выбрать ПО»</b> → найдите <b>{model}</b>"
+      "В поле «Использовать» выберите <b>«Выбрать ПО»</b> → найдите драйвер для модели вашего принтера."
     ]
   }
 };
 let lang = localStorage.getItem('psLang') || 'ru';
-let lastModel = 'HP LaserJet P2015 Series';
+let lastModel = '';
 let lastIp = '-';
 
 function esc(v){
@@ -1728,7 +1728,7 @@ function fillSteps(listEl, steps){
   steps.forEach(s=>{
     const li = document.createElement('li');
     // Model comes from the printer's USB descriptor: escape before innerHTML.
-    li.innerHTML = s.replace(/{model}/g, () => esc(lastModel)).replace(/{ip}/g, () => esc(lastIp));
+    li.innerHTML = s.replace(/{model}/g, () => esc(lastModel || (lang === "ru" ? "ваш принтер" : "your printer"))).replace(/{ip}/g, () => esc(lastIp));
     listEl.appendChild(li);
   });
 }
@@ -1771,7 +1771,7 @@ function refresh(){
   fetch('/api/status').then(r=>r.json()).then(j=>{
     const d = dict[lang];
   document.querySelectorAll("[data-ru]").forEach(function(e){if(!e.dataset.en)e.dataset.en=e.textContent;e.textContent=lang==="ru"?e.dataset.ru:e.dataset.en;});
-    lastIp = j.ip; lastModel = j.model || lastModel;
+    lastIp = j.ip; lastModel = j.model || '';
     document.getElementById('subtitle').textContent = d.subtitle + ' · ' + j.ip;
 
     document.getElementById('v_pStatus').innerHTML = j.printerReady && (j.usbPortStatus < 0 || (j.usbPortStatus & 56) === 24)

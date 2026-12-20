@@ -1,3 +1,7 @@
+## V0.2.17
+
+- Update Windows setup guidance in both portal languages: SNMP enabled, public community, device index 1, model-appropriate driver. Refresh dashboard previews and README instructions. No printing or USB transport changes.
+
 ## V0.2.16
 
 - Promote the hardware-tested HP SSP-first manual supplies path to production. All four toner percentages and page estimates were received in about 0.53 s even with a truncated XML trailer; retain the partial flag and per-field cache freshness.
