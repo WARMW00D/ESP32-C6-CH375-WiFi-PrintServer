@@ -43,3 +43,4 @@ inline void portalFinishLocale(String& page,const char* selected){
 if(lang==='ru'){document.querySelectorAll('[data-ru]').forEach(function(e){e.textContent=e.getAttribute('data-ru');});var title=document.querySelector('title[data-title-ru]');if(title)document.title=title.getAttribute('data-title-ru');}
 })();</script></body></html>)JS";
 }
+

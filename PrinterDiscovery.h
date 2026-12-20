@@ -95,6 +95,7 @@ inline mobileprint::OutputLanguage selectOutputLanguage(const Languages& caps, c
   if(selection && strcmp(selection,"pcl5")==0) return OutputLanguage::Pcl5;
   if(selection && strcmp(selection,"pcl6")==0) return OutputLanguage::PclXL;
   if(selection && strcmp(selection,"ps")==0) return OutputLanguage::PostScript;
+  // C6: measured PCL 5 is faster and uses less band memory.
   if(caps.pcl5 || caps.pcl) return OutputLanguage::Pcl5;
   if(caps.pclXL) return OutputLanguage::PclXL;
   if(caps.postscript) return OutputLanguage::PostScript;
@@ -244,3 +245,4 @@ inline Bytes respond(const uint8_t* data,size_t n,const Info& info,Trace trace=n
   return response;
 }
 } // namespace printerdiscovery
+

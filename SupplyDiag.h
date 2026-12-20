@@ -265,3 +265,4 @@ inline std::string ewsSummary(const std::string& raw){
 }
 inline bool complete(const std::string& s,bool isCanon){if(isCanon){auto p=s.find("GetStatusResponse");return p!=std::string::npos&&s.find("</cmd>",p)!=std::string::npos;}auto xml=lower(s);return xml.find("</devicestatuspage>")!=std::string::npos||xml.find("</suppliesstatuspage>")!=std::string::npos;}
 }
+

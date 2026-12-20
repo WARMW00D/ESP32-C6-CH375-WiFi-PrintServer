@@ -1,3 +1,16 @@
+## V0.2.22 — 2026-12-20 (stable source release)
+
+- Auto prefers PCL 5 → PCL XL → PostScript according to IEEE 1284 declarations. User benchmarks on V0.2.21: PCL 5 70.7 s, PCL XL 89.2 s, PS 83.9 s (600 dpi color IPP, USB transfer completion).
+- No changes to the encoders or USB transport. Keep CH375_FAST_BUS=3. Manual overrides remain available.
+- Update bilingual labels and documentation, add version consistency check. Auto selection of PCL 5 confirmed on hardware by WARMW00D. Publish tested source; freeze C6 features. Future features target S3 only.
+
+## V0.2.21 (final C6 encoder test)
+
+- Port lossless PCL 5, PCL XL and PostScript optimizations. No JPEG.
+- Bound on-demand image-band allocations, preserve a 48 KiB heap reserve, fall back to smaller bands or the legacy streaming encoder.
+- Keep PCL XL → PCL 5 → PostScript Auto priority and CH375_FAST_BUS=3. RAW/LPR transport unchanged.
+- Add native pixel round-trip and simulated allocation-failure tests. C6 feature freeze after physical validation; future features target S3.
+
 ## V0.2.17
 
 - Update Windows setup guidance in both portal languages: SNMP enabled, public community, device index 1, model-appropriate driver. Refresh dashboard previews and README instructions. No printing or USB transport changes.

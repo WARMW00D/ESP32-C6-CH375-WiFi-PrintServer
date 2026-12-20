@@ -11,3 +11,4 @@ inline const char* outputLanguageName(OutputLanguage language) {
   }
 }
 }
+

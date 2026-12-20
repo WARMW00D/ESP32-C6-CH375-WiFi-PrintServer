@@ -1,9 +1,11 @@
 // ============================================================
-//  esp32-c6-ch375-printserver.ino  (V0.2.15) — WiFi принт-сервер:
+//  esp32-c6-ch375-printserver.ino — WiFi принт-сервер:
+//  Версия: FirmwareVersion.h (PRINTSERVER_VERSION); VERSION.txt, CHANGELOG.md.
 //  ESP32-C6 + CH375B в параллельном режиме. RAW (9100), LPR/LPD (515),
-//  экспериментальный IPP (631, PWG Raster -> PCL 5), веб-портал (RU/EN),
-//  SSDP/UPnP + mDNS, опрос статуса по PJL, WPA2-Enterprise, RGB-индикатор,
-//  опциональный OLED-дисплей. Версия и история: VERSION.txt, CHANGELOG.md.
+//  IPP/AirPrint (631, PWG Raster/URF -> PCL XL, PCL 5, PostScript),
+//  веб-портал (RU/EN), SSDP/UPnP, mDNS, SNMP, USB GET_PORT_STATUS,
+//  ручная PJL-диагностика, расходники, IPP/BTHome BLE, WPA2-Enterprise,
+//  RGB-индикатор, опциональный OLED-дисплей.
 //  ----------------------------------------------------------------
 //  ЖЕЛЕЗО (см. даташит CH375, разделы 4, 6.2.1, 7.3, 8.1):
 //    ESP32-C6 Super Mini  <-- 8-бит параллельная шина -->  CH375B  <-- USB -->  принтер
@@ -47,6 +49,7 @@
 #define PRINTSERVER_DEBUG 0
 #endif
 #include "MobilePrint.h"
+#include "SmartHomeBle.h"
 #include "PrinterDiscovery.h"
 #include "SupplyDiag.h"
 #include "PortalLocale.h"
@@ -263,7 +266,7 @@ void ch375BusSetInput() {
   ch375BusCurrentDir = CH375_BUS_INPUT;
 }
 #if CH375_FAST_BUS
-// Experimental: all CH375 pins are GPIO0..23, so the eight data lines are
+// Fast parallel bus: all CH375 pins are GPIO0..23, so the eight data lines are
 // set with two register writes from a 256-entry table instead of eight
 // digitalWrite() calls, and strobes are driven directly through registers.
 uint32_t ch375DataSetMask[256];
@@ -734,6 +737,16 @@ volatile uint32_t supplyGeneration=0;
 uint32_t supplyCacheGeneration=0;
 void handleSupplyStatus();
 void handleSupplyRefresh();
+smarthome::Status smartStatus();
+void smartTick(bool allowUsb=true);
+void smartLoad();
+void handleSmartHome();
+void handleSmartSave();
+bool smartBle=false, smartIpp=true;
+unsigned smartSeconds=10, smartMinutes=0;
+uint32_t smartLastPoll=0;
+smarthome::Beacon smartBeacon;
+std::vector<smarthome::Marker> smartMarkers;
 void handleSupplyApi();
 bool ewsOutToggle=false,ewsInToggle=false;
 
@@ -1643,7 +1656,7 @@ button.wide{margin-top:10px;width:100%;padding:10px;background:#3b82f6;color:#ff
 
 <div class="card instructions">
   <h3>Android / iOS · IPP / AirPrint</h3>
-  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a></div>
+  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a><a class="menu-btn" href="/smart-home"><span data-ru='Умный дом'>Smart Home</span></a></div>
   <ol id="l_androidSteps"></ol>
 </div>
 <div class="foot">ESP32-C6 Print Server · )HTML" PRINTSERVER_VERSION R"HTML(</div>
@@ -1858,7 +1871,7 @@ small{color:#64748b}
 </form>
 <div class="card instructions">
   <h3>Android / iOS · IPP / AirPrint</h3>
-  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a></div>
+  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a><a class="menu-btn" href="/smart-home"><span data-ru='Умный дом'>Smart Home</span></a></div>
   <ol id="l_androidSteps"></ol>
 </div>
 <script>
@@ -2158,9 +2171,9 @@ void logEwsReply(const char* kind,const std::string& req,const std::string& raw)
     Serial.printf("[Supplies] EWS tail: %s\n",supplydiag::ewsSample(raw,true).c_str());
   }
 }
-void handleSupplyRefresh(){
-  if(!checkPost())return;
-  if(!printerReady||jobInProgress || mobileIpp.busy()){configServer.send(409,"text/plain","Printer unavailable or print job active");return;}
+bool smartReadSupplies(){
+  if(!printerReady || jobInProgress || mobileIpp.busy())return false;
+  smartLastPoll=millis();
   auto generation=supplyGeneration;bool canon=isCanonSupply();
   const auto* ep=supplyVid==0x03f0?supplydiag::ews(supplyInterfaces):nullptr;
   if(supplyCacheGeneration!=generation)hpSupplyCache.clear();
@@ -2169,7 +2182,7 @@ void handleSupplyRefresh(){
   else{
     auto req=canon?std::string():supplydiag::hplipRequest(true);
     bool got=collectSupplyRaw(canon,ep,supplyRaw,req);
-    if(!printerReady||generation!=supplyGeneration){supplyRaw.clear();configServer.send(409,"text/plain","Printer changed");return;}
+    if(!printerReady||generation!=supplyGeneration){supplyRaw.clear();return false;}
     if(got)supplySnapshot=canon?supplydiag::canon(supplyRaw):supplydiag::hp(supplyRaw);
     const char* hpKind="info_ssp.xml (HPLIP LF)";
     if(!canon&&!supplydiag::hpHasNumbers(supplySnapshot)){
@@ -2179,7 +2192,7 @@ void handleSupplyRefresh(){
       supplyRaw.clear();supplySnapshot={};req=supplydiag::hplipRequest();
       hpKind="info_device_status.xml (HPLIP LF fallback)";
       got=collectSupplyRaw(false,ep,supplyRaw,req);
-      if(!printerReady||generation!=supplyGeneration){supplyRaw.clear();configServer.send(409,"text/plain","Printer changed");return;}
+      if(!printerReady||generation!=supplyGeneration){supplyRaw.clear();return false;}
       if(got)supplySnapshot=supplydiag::hp(supplyRaw);
     }
     supplyResult=supplySnapshot.levels.empty()?"No valid levels / Нет данных":supplySnapshot.partial?"Partial USB reply / Неполный ответ USB":"OK";
@@ -2200,7 +2213,70 @@ void handleSupplyRefresh(){
       }
     }
   }
+
+  return true;
+}
+void handleSupplyRefresh(){
+  if(!checkPost())return;
+  if(!smartReadSupplies()){configServer.send(409,"text/plain","Printer unavailable or print job active");return;}
   configServer.sendHeader("Location","/supplies");configServer.send(303);
+}
+smarthome::Status smartStatus(){
+  smarthome::Status st;
+  st.connected=printerReady;st.port=printerReady?usbPortStatus:-1;st.running=jobInProgress || mobileIpp.busy();
+  for(auto& m:smartMarkers)m.level=-2;
+  if(supplyCacheValid()&&supplyUpdated&&uint32_t(millis()-supplyUpdated)<86400000UL){
+    for(const auto& l:supplySnapshot.levels){
+      auto it=std::find_if(smartMarkers.begin(),smartMarkers.end(),[&](const smarthome::Marker& m){return m.name==l.name;});
+      if(it==smartMarkers.end()){
+        smartMarkers.push_back({l.name,smarthome::color(l.name),"unknown",-2});
+        it=smartMarkers.end()-1;
+      }
+      int level=l.percent>=0&&l.percent<=100?l.percent:-2;
+      if(const auto* c=hpSupplyCache.find(l.name)){if(supplyVid==0x03f0&&c->percent.stale)level=-2;}
+      it->level=level;
+    }
+  }
+  st.markers=smartMarkers;return st;
+}
+smarthome::Status smartIppStatus(){auto st=smartStatus();if(!smartIpp)for(auto& m:st.markers)m.level=-2;return st;}
+void smartLoad(){
+  prefs.begin("smarthome",true);
+  smartBle=prefs.getBool("ble",false);smartIpp=prefs.getBool("ipp",true);
+  smartSeconds=constrain(prefs.getUInt("seconds",10),5u,60u);
+  smartMinutes=prefs.getUInt("minutes",0);if(smartMinutes&&(smartMinutes<15||smartMinutes>120))smartMinutes=0;
+  prefs.end();smartLastPoll=millis();
+  mobileIpp.setTelemetry(smartIppStatus);
+}
+void smartTick(bool allowUsb){
+  if(allowUsb&&smartMinutes&&printerReady&&!(jobInProgress || mobileIpp.busy())&&usbPortStatus>=0&&(usbPortStatus&0x38)==0x18
+     && uint32_t(millis()-smartLastPoll)>=smartMinutes*60000UL)smartReadSupplies();
+  static uint32_t lastTick=0;
+  if((smartBle||smartBeacon.active())&&(!allowUsb||uint32_t(millis()-lastTick)>=250)){
+    lastTick=millis();smartBeacon.update(smartBle,smartSeconds,smartStatus());
+  }
+}
+void handleSmartHome(){
+  if(!checkPortalAuth())return;
+  String page=R"SMART(<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title data-title-ru="Умный дом">Smart Home</title><style>body{font:16px system-ui;max-width:780px;margin:24px auto;padding:16px;background:#0f172a;color:#e2e8f0}a,button{display:inline-block;background:#1d4ed8;color:white;border:1px solid #60a5fa;border-radius:8px;padding:10px 14px;text-decoration:none;font:inherit;cursor:pointer}label{display:block;margin:16px 0}input{font:inherit}</style><nav><a href="/"><span data-ru="Панель">Dashboard</span></a> <a href="/supplies"><span data-ru="Расходные материалы">Supplies</span></a></nav><h2><span data-ru="Умный дом">Smart Home</span></h2><form method="post" action="/smart-home"><label><input type="checkbox" name="ipp" value="1" )SMART";
+  if(smartIpp)page+="checked";
+  page+="><span data-ru='Расходники через IPP'>IPP supplies</span></label><label><input type='checkbox' name='ble' value='1' ";
+  if(smartBle)page+="checked";
+  page+="><span data-ru='BTHome BLE (открытая рассылка)'>BTHome BLE (unencrypted broadcast)</span></label><label><span data-ru='Обновление BLE, сек (5–60)'>BLE refresh, seconds (5–60)</span> <input type='number' name='seconds' min='5' max='60' value='"+String(smartSeconds)+"'></label><label><span data-ru='Автоопрос USB, мин (0 — выкл.; 15–120)'>USB auto refresh, min (0 = off; 15–120)</span> <input type='number' name='minutes' min='0' max='120' value='"+String(smartMinutes)+"'></label><p><span data-ru='Автоопрос может разбудить принтер. IPP и BLE читают только кеш.'>Auto refresh may wake the printer. IPP and BLE only read cached values.</span></p><button><span data-ru='Сохранить'>Save</span></button></form>";
+  portalFinishLocale(page,nullptr);
+  configServer.send(200,"text/html; charset=utf-8",page);
+}
+void handleSmartSave(){
+  if(!checkPost())return;
+  if(!configServer.hasArg("seconds")||!configServer.hasArg("minutes")){configServer.send(400,"text/plain","Missing interval");return;}
+  unsigned sec=configServer.arg("seconds").toInt(),min=configServer.arg("minutes").toInt();
+  if(sec<5||sec>60||(min!=0&&(min<15||min>120))){configServer.send(400,"text/plain","Invalid interval");return;}
+  smartIpp=configServer.hasArg("ipp");smartBle=configServer.hasArg("ble");
+  smartSeconds=sec;smartMinutes=min;smartLastPoll=millis();
+  prefs.begin("smarthome",false);prefs.putBool("ipp",smartIpp);prefs.putBool("ble",smartBle);
+  prefs.putUInt("seconds",sec);prefs.putUInt("minutes",min);prefs.end();
+  smartTick(false);
+  configServer.sendHeader("Location","/smart-home");configServer.send(303);
 }
 // Probes never overwrite the real supplies cache or concatenate dynamic XML.
 void handleSupplyProbe(){
@@ -2224,7 +2300,7 @@ void handleSupplyProbe(){
 }
 void handleSupplyStatus(){
   if(!checkPortalAuth())return;
-  String page="<!doctype html><html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title data-title-ru='Расходные материалы'>Supplies</title><style>body{font:16px system-ui;max-width:780px;margin:24px auto;padding:12px;background:#0f172a;color:#e2e8f0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#1e293b;padding:12px;border-radius:8px}progress{appearance:none;-webkit-appearance:none;width:160px;max-width:42vw;height:13px;border:1px solid #94a3b8;border-radius:4px;overflow:hidden;vertical-align:middle;background:#334155;--ink:#64748b}progress::-webkit-progress-bar{background:#334155}progress::-webkit-progress-value{background:var(--ink)}progress::-moz-progress-bar{background:var(--ink)}progress.k{--ink:#030712;border-color:#94a3b8;background:#94a3b8}progress.k::-webkit-progress-bar{background:#94a3b8}progress.c{--ink:#22d3ee}progress.m{--ink:#e879f9}progress.y{--ink:#facc15}progress.color{--ink:linear-gradient(90deg,#22d3ee,#e879f9,#facc15)}.menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}</style><nav class='menu-actions'><a class='menu-btn' href='/'><span data-ru='Панель'>Dashboard</span></a><a class='menu-btn' href='/airprint'>AirPrint / IPP</a></nav><h2><span data-ru='Расходные материалы'>Supplies</span></h2><form action='/supplies-refresh' method='POST'><button class='menu-btn'><span data-ru='Обновить'>Refresh</span></button></form><p><span data-ru='Только ручной опрос USB; может разбудить принтер.'>Manual USB read only; may wake printer.</span></p>";
+  String page="<!doctype html><html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title data-title-ru='Расходные материалы'>Supplies</title><style>body{font:16px system-ui;max-width:780px;margin:24px auto;padding:12px;background:#0f172a;color:#e2e8f0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#1e293b;padding:12px;border-radius:8px}progress{appearance:none;-webkit-appearance:none;width:160px;max-width:42vw;height:13px;border:1px solid #94a3b8;border-radius:4px;overflow:hidden;vertical-align:middle;background:#334155;--ink:#64748b}progress::-webkit-progress-bar{background:#334155}progress::-webkit-progress-value{background:var(--ink)}progress::-moz-progress-bar{background:var(--ink)}progress.k{--ink:#030712;border-color:#94a3b8;background:#94a3b8}progress.k::-webkit-progress-bar{background:#94a3b8}progress.c{--ink:#22d3ee}progress.m{--ink:#e879f9}progress.y{--ink:#facc15}progress.color{--ink:linear-gradient(90deg,#22d3ee,#e879f9,#facc15)}.menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}</style><nav class='menu-actions'><a class='menu-btn' href='/'><span data-ru='Панель'>Dashboard</span></a><a class='menu-btn' href='/airprint'>AirPrint / IPP</a></nav><h2><span data-ru='Расходные материалы'>Supplies</span></h2><form action='/supplies-refresh' method='POST'><button class='menu-btn'><span data-ru='Обновить'>Refresh</span></button></form><p><span data-ru='По умолчанию ручной опрос USB; автоопрос настраивается в «Умный дом». Может разбудить принтер.'>Manual USB read by default; auto refresh in Smart Home. May wake printer.</span></p>";
   page+="<p>"+portalStatusLabel(supplyCacheValid()?supplyResult:String("Not queried"))+"</p>";
   if(supplyCacheValid()){
     for(const auto& l:supplySnapshot.levels){
@@ -2387,6 +2463,8 @@ void webPortalBegin() {
   configServer.on("/airprint", HTTP_GET, handleAirPrintSettings);
   configServer.on("/airprint", HTTP_POST, handleAirPrintSave);
   configServer.on("/printer-pjl", HTTP_POST, handleManualPjlStatus);
+  configServer.on("/smart-home", HTTP_GET, handleSmartHome);
+  configServer.on("/smart-home", HTTP_POST, handleSmartSave);
   configServer.on("/supplies", HTTP_GET, handleSupplyStatus);
   configServer.on("/supplies-refresh", HTTP_POST, handleSupplyRefresh);
   configServer.on("/supplies-probe", HTTP_POST, handleSupplyProbe);
@@ -2459,6 +2537,7 @@ void startConfigPortal() {
     pollPrinterStatus();
     refreshMobilePrintProfile();
     mobileIpp.poll();
+    smartTick();
     servePrintClients();
     serveLprClients();
 #ifdef ENABLE_OLED_DISPLAY
@@ -2502,7 +2581,7 @@ void startConfigPortal() {
 
 void handleRawClient(WiFiClient &client) {
   Serial.printf("[RAW] Клиент подключился: %s\n", client.remoteIP().toString().c_str());
-  jobInProgress = true;
+  jobInProgress = true;smartTick(false);
   currentLedState = LED_STATE_PRINTING;
   unsigned long jobStartMs = millis();
   unsigned long lastDataMs = jobStartMs;
@@ -2590,7 +2669,7 @@ void lprSendAck(WiFiClient &client) {
 
 void handleLprClient(WiFiClient &client) {
   Serial.printf("[LPR] Клиент подключился: %s\n", client.remoteIP().toString().c_str());
-  jobInProgress = true;
+  jobInProgress = true;smartTick(false);
   currentLedState = LED_STATE_PRINTING;
 
   int cmd = -1;
@@ -2808,6 +2887,7 @@ void setup() {
     }
   }
 
+  smartLoad();
   prefs.begin("mobileprint", true);
   airprintEnabled = prefs.getBool("air", true);
   mobileProfile = prefs.getString("profile", "auto");
@@ -2834,6 +2914,7 @@ void loop() {
   pollPrinterStatus();
   refreshMobilePrintProfile();
     mobileIpp.poll();
+    smartTick();
   pollPrinterDiscovery();
   configServer.handleClient();
   ssdpLoop();

@@ -6,6 +6,34 @@
 #include <string.h>
 #include <stdio.h>
 #include "PrintLanguage.h"
+#include "PclXlCompression.h"
+#include "RasterDeflate.h"
+// CH375B / C6: reserve RAM for Wi-Fi, IPP and portal. No JPEG codec.
+#if defined(ARDUINO_ARCH_ESP32)
+#include "esp_heap_caps.h"
+#endif
+#ifndef MOBILE_PRINT_C6_HEAP_RESERVE
+#define MOBILE_PRINT_C6_HEAP_RESERVE 49152u
+#endif
+#ifndef MOBILE_PRINT_C6_PS_MAX_BAND
+#define MOBILE_PRINT_C6_PS_MAX_BAND 65520u
+#endif
+#ifndef MOBILE_PRINT_PCL5_RGB_BANDS
+#define MOBILE_PRINT_PCL5_RGB_BANDS 0
+#endif
+#ifndef MOBILE_PRINT_PCL5_BANDS
+#define MOBILE_PRINT_PCL5_BANDS 1
+#endif
+#ifndef MOBILE_PRINT_PS_BANDS
+#define MOBILE_PRINT_PS_BANDS 1
+#endif
+#ifndef MOBILE_PRINT_PS_FLATE
+#define MOBILE_PRINT_PS_FLATE 1
+#endif
+#include <stdlib.h>
+#ifndef MOBILE_PRINT_XL_ADAPTIVE
+#define MOBILE_PRINT_XL_ADAPTIVE 1
+#endif
 
 #ifndef MOBILE_PRINT_COLOR_DELTA
 #define MOBILE_PRINT_COLOR_DELTA 1
@@ -82,7 +110,12 @@ class PwgRaster {
  public:
   typedef bool (*Writer)(const uint8_t *, size_t);
   explicit PwgRaster(Writer writer) : writer_(writer) { reset(); }
+  ~PwgRaster() { free(xlBand_); releaseRawBand(); }
+  PwgRaster(const PwgRaster&)=delete;
+  PwgRaster& operator=(const PwgRaster&)=delete;
   void reset() {
+    releaseRawBand(); bandActive_=false; bandCount_=bandWhite_=pclRaw_=psFlate_=psRle_=psDouble_=0; rawAllocated_=xlAllocated_=0;
+    releaseXlBand(); xlAdaptive_=false; xlRawRows_=xlRleRows_=xlDeltaRows_=xlWhiteRows_=xlBands_=0;
     state_ = Sync; pos_ = rowPos_ = row_ = pages_ = repeat_ = run_ = 0;
     urf_ = false; expectedPages_ = 0; pixelPos_ = 0; colorPage_ = false;
     started_ = pageOpen_ = false; error_ = nullptr;
@@ -97,6 +130,21 @@ class PwgRaster {
   uint64_t pclBytes() const { return pclBytes_; }
   uint32_t mode2Rows() const { return mode2Rows_; }
   uint32_t mode3Rows() const { return mode3Rows_; }
+  uint32_t xlRawRows() const { return xlRawRows_; }
+  uint32_t xlRleRows() const { return xlRleRows_; }
+  uint32_t xlDeltaRows() const { return xlDeltaRows_; }
+  uint32_t xlWhiteRows() const { return xlWhiteRows_; }
+  uint32_t xlBands() const { return xlBands_; }
+  bool xlAdaptive() const { return xlAdaptive_; }
+  bool bandsActive() const { return bandActive_; }
+  size_t rawAllocatedBytes() const { return rawAllocated_; }
+  size_t xlAllocatedBytes() const { return xlAllocated_; }
+  uint32_t psDoublePassBands() const { return psDouble_; }
+  uint32_t bands() const { return bandCount_; }
+  uint32_t whiteRows() const { return bandWhite_; }
+  uint32_t pclRawRows() const { return pclRaw_; }
+  uint32_t psFlateBands() const { return psFlate_; }
+  uint32_t psRleBands() const { return psRle_; }
   void setDuplex(const char *sides) {
     duplex_ = sides && strcmp(sides, "two-sided-long-edge") == 0 ? 1 :
               sides && strcmp(sides, "two-sided-short-edge") == 0 ? 2 : 0;
@@ -181,41 +229,13 @@ class PwgRaster {
         const uint8_t *rgb=rowData_+3*margin_;
         if (!otherRow(rgb,outWidth*3)) return false;
       } else if (colorPage_) {
-        // RGB raster rows must be sent in full; zero padding would be black.
-        const uint8_t *rgb = rowData_ + 3 * margin_;
-        size_t count = outWidth * 3;
-        size_t nPacked = 0;
-        uint8_t mode = 2;
-#if MOBILE_PRINT_COLOR_DELTA
-        if (seedValid_ && memcmp(rgb, seed_, count)==0) {
-          packed_[0]=0; packed_[1]=rgb[0]; nPacked=2; mode=3;
+        if(bandActive_) {
+          if(!rawBandRow(rowData_+3*margin_,outWidth*3))return false;
         } else {
-          nPacked = packBits(rgb, count, packed_);
-        if (seedValid_) {
-          // A mode switch takes five bytes. Only choose delta if it wins.
-          const size_t budget = nPacked > (colorMode_ == 2 ? 5u : 0u)
-              ? nPacked - (colorMode_ == 2 ? 5u : 0u) : 0;
-          const size_t delta = deltaRow(rgb, seed_, count, packed_, budget);
-          if (delta <= budget && (delta < nPacked || colorMode_ == 3)) {
-            nPacked = delta; mode = 3;
-          } else {
-            nPacked = packBits(rgb, count, packed_);
-          }
+        // A continuous full-width raster preserves the delta seed across
+        // buffer boundaries; white repeat rows are cheap Mode 3 data.
+        if(!pcl5StreamRow(rowData_+3*margin_,outWidth*3))return false;
         }
-        }
-        if (mode != colorMode_) {
-          if (!text(mode == 3 ? "\033*b3M" : "\033*b2M")) return false;
-          colorMode_ = mode;
-        }
-        memcpy(seed_, rgb, count);
-        seedValid_ = true;
-#else
-        nPacked = packBits(rgb, count, packed_);
-#endif
-        if (mode == 3) ++mode3Rows_; else ++mode2Rows_;
-        char cmd[32];
-        int n = snprintf(cmd, sizeof(cmd), "\033*b%uW", unsigned(nPacked));
-        if (!write(reinterpret_cast<const uint8_t *>(cmd), size_t(n)) || !write(packed_, nPacked)) return false;
       } else {
       const size_t count = (outWidth + 7) / 8;
       memset(bits_, 0, count);
@@ -238,6 +258,9 @@ class PwgRaster {
         // Both PS DeviceGray and the XL indexed palette use 0=black, 1=white.
         for(size_t i=0;i<count;++i) bits_[i]^=255;
         if(!otherRow(bits_,count)) return false;
+      } else if(bandActive_) {
+        for(size_t i=0;i<count;++i)bits_[i]^=255;
+        if(!rawBandRow(bits_,count))return false;
       } else {
       // PCL zero-fills the rest of a short row, so trailing white bytes are
       // dropped. Fully white rows are not sent at all: they are counted and
@@ -264,9 +287,13 @@ class PwgRaster {
     if (--repeat_) return true;
     if (row_ == height_) {
       blankRows_ = 0; // trailing white rows never need to be printed
-      if (language_ == OutputLanguage::Pcl5) { if (!text("\033*rB\f")) return false; }
+      if(bandActive_) {
+        if(!emitRawBand())return false;
+        if(!text(language_==OutputLanguage::Pcl5?"\f":"grestore\nshowpage\n"))return false;
+      } else if (language_ == OutputLanguage::Pcl5) { if (!text("\033*rB\f")) return false; }
       else if (language_ == OutputLanguage::PclXL) {
-        if(!xlOp(0xb2) || !xlU16(1,0x31) || !xlOp(0x44)) return false;
+        if(xlAdaptive_ ? !xlEndBandPage() : !xlOp(0xb2))return false;
+        if(!xlU16(1,0x31) || !xlOp(0x44)) return false;
       } else if (!psEndRaster() || !text("grestore\nshowpage\n")) return false;
       pageOpen_ = false; ++pages_; state_ = Header;
     } else state_ = Repeat;
@@ -284,7 +311,9 @@ class PwgRaster {
       char trailer[64];int n=snprintf(trailer,sizeof(trailer),"%%%%Trailer\n%%%%Pages: %u\n%%%%EOF\n",unsigned(pages_));
       if(n<=0||size_t(n)>=sizeof(trailer)||!text(trailer))return false;
     }
-    return closeLanguage() && flushOut();
+    const bool ok=closeLanguage() && flushOut();
+    releaseXlBand(); releaseRawBand();
+    return ok;
   }
   void abort() {
     // A partial page may already have printed. Never resend failed USB bytes:
@@ -296,7 +325,7 @@ class PwgRaster {
         // Do not synthesize the missing image data or finish a partial page.
         // On PJL devices UEL aborts the language; otherwise close the USB job.
       } else if(language_==OutputLanguage::PostScript && !usbError()) {
-        if(pageOpen_) { psEndRaster(); text("grestore\n"); }
+        if(pageOpen_) { if(!bandActive_)psEndRaster(); text("grestore\n"); }
         text("%%EOF\n");
       }
       closeLanguage();
@@ -310,11 +339,24 @@ class PwgRaster {
   Writer writer_;
   uint8_t header_[1796], rowData_[4961 * 3], bits_[621];
   uint8_t packed_[4961 * 3 + (4961 * 3) / 128 + 1]; // worst case RGB PackBits
-  #if MOBILE_PRINT_COLOR_DELTA
+  #if MOBILE_PRINT_COLOR_DELTA || MOBILE_PRINT_XL_ADAPTIVE || MOBILE_PRINT_PCL5_BANDS || MOBILE_PRINT_PS_FLATE
   uint8_t seed_[4961 * 3];
   uint8_t colorMode_ = 2;
   bool seedValid_ = false;
 #endif
+  uint8_t* rawBand_=nullptr;
+  size_t rawAllocated_=0,xlAllocated_=0;
+  uint32_t psDouble_=0;
+  size_t rawCapacity_=0,rawLeft_=0,rawRight_=0;
+  uint16_t rawRows_=0,rawY_=0;
+  bool bandActive_=false;
+  uint32_t bandCount_=0,bandWhite_=0,pclRaw_=0,psFlate_=0,psRle_=0;
+  uint8_t* xlBand_=nullptr;
+  size_t xlCapacity_=0,xlUsed_=0,xlLeft_=0,xlRight_=0;
+  uint16_t xlRows_=0,xlStartRow_=0;
+  uint8_t xlMode_=0;
+  bool xlAdaptive_=false,xlPending_=false;
+  uint32_t xlRawRows_=0,xlRleRows_=0,xlDeltaRows_=0,xlWhiteRows_=0,xlBands_=0;
   uint64_t inputBytes_ = 0, pclBytes_ = 0;
   uint32_t mode2Rows_ = 0, mode3Rows_ = 0;
   uint8_t pixel_[3], pixelBytes_ = 1, pixelPos_ = 0;
@@ -386,13 +428,24 @@ class PwgRaster {
     }
     started_=true;
     if(language_==OutputLanguage::PclXL) {
-      // Little endian protocol class 1.1. UnitsPerMeasure, Measure, ErrorReport,
+      // Allocate only for an XL job; constrained devices fall back to the
+      // previous protocol class 1.1 if even the smaller buffer is unavailable.
+#if MOBILE_PRINT_XL_ADAPTIVE
+      xlCapacity_=32768;
+      xlBand_=allocateRaster(xlCapacity_);
+      if(!xlBand_){xlCapacity_=16384;xlBand_=allocateRaster(xlCapacity_);}
+      xlAdaptive_=xlBand_!=nullptr;
+      xlAllocated_=xlAdaptive_?xlCapacity_:0;
+#endif
+      // Little endian protocol class 2.1 for DeltaRow, or 1.1 fallback.
+      // UnitsPerMeasure, Measure, ErrorReport,
       // BeginSession, SourceType, DataOrg, OpenDataSource.
-      return text(") HP-PCL XL;1;1;Comment ESP32 IPP\n") &&
+      return text(xlAdaptive_?") HP-PCL XL;2;1;Comment ESP32 IPP\n":") HP-PCL XL;1;1;Comment ESP32 IPP\n") &&
         xlXY(dpi_,dpi_,0x89)&&xlU8(0,0x86)&&xlU8(3,0x8f)&&xlOp(0x41)&&
         xlU8(0,0x88)&&xlU8(1,0x82)&&xlOp(0x48);
     }
-    if(!text("%!PS-Adobe-3.0\n%%Pages: (atend)\n%%LanguageLevel: 2\n%%EndComments\n"
+    if(!text(bandActive_ && MOBILE_PRINT_PS_FLATE?"%!PS-Adobe-3.0\n%%Pages: (atend)\n%%LanguageLevel: 3\n%%EndComments\n":"%!PS-Adobe-3.0\n%%Pages: (atend)\n%%LanguageLevel: 2\n%%EndComments\n"))return false;
+    if(!text(
              "<< /PageSize [595.2756 841.8898] >> setpagedevice\n"
              "currentpagedevice /Duplex known { "))return false;
     if(!text(duplex_? "<< /Duplex true >> setpagedevice ":"<< /Duplex false >> setpagedevice "))return false;
@@ -419,10 +472,16 @@ class PwgRaster {
         const uint8_t palette[]={0xc0,2,0xf8,0x02,0xc8,0xc0,2,0,255,0xf8,0x06};
         if(!write(palette,sizeof(palette)))return false;
       }
-      if(!xlOp(0x6a)||!xlXY(margin_,margin_,0x4c)||!xlOp(0x6b))return false;
+      if(!xlOp(0x6a))return false;
+      if(xlAdaptive_){xlUsed_=xlRows_=0;xlPending_=false;return true;}
+      if(!xlXY(margin_,margin_,0x4c)||!xlOp(0x6b))return false;
       // ColorDepth, ColorMapping, SourceWidth, SourceHeight, DestinationSize.
       return xlU8(colorPage_?2:0,0x62)&&xlU8(colorPage_?0:1,0x64)&&
         xlU16(w,0x6c)&&xlU16(h,0x6b)&&xlXY(w,h,0x67)&&xlOp(0xb0);
+    }
+    if(bandActive_) {
+      char cmd[80];int n=snprintf(cmd,sizeof(cmd),"%%%%Page: %u %u\ngsave\n",unsigned(pages_+1),unsigned(pages_+1));
+      return n>0&&size_t(n)<sizeof(cmd)&&write(reinterpret_cast<const uint8_t*>(cmd),size_t(n));
     }
     psTuple_=0;psTupleN_=0;psColumn_=0;
     char cmd[650];
@@ -456,14 +515,312 @@ class PwgRaster {
     }
     return true;
   }
-  bool psEndRaster() {
+  bool psEndRaster(bool rle=true) {
     const uint8_t eod=128;
-    if(!psAscii85(&eod,1))return false;
+    if(rle && !psAscii85(&eod,1))return false;
     if(psTupleN_ && !psAscii85Group(psTuple_<<(8*(4-psTupleN_)),psTupleN_))return false;
     psTupleN_=0;psTuple_=0;
     return text("~>\nRsrc flushfile Rsrc closefile A85 flushfile A85 closefile\n");
   }
+  static uint8_t* allocateRaster(size_t bytes) {
+#if defined(MOBILE_PRINT_TEST_HEAP_LIMIT)
+    // Host-only injection of allocation failure for fallback tests.
+    if(bytes>size_t(MOBILE_PRINT_TEST_HEAP_LIMIT))return nullptr;
+#elif defined(ARDUINO_ARCH_ESP32)
+    const size_t caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    const size_t available=heap_caps_get_free_size(caps);
+    if(available<bytes || available-bytes<MOBILE_PRINT_C6_HEAP_RESERVE ||
+       heap_caps_get_largest_free_block(caps)<bytes)return nullptr;
+#endif
+    return static_cast<uint8_t*>(malloc(bytes));
+  }
+  void releaseRawBand() {
+    free(rawBand_);rawBand_=nullptr;rawCapacity_=0;rawRows_=0;
+  }
+  void initRawBand() {
+    if(language_==OutputLanguage::Pcl5 && (!MOBILE_PRINT_PCL5_BANDS || (colorPage_&&!MOBILE_PRINT_PCL5_RGB_BANDS)))return;
+    if(language_==OutputLanguage::PostScript && !MOBILE_PRINT_PS_BANDS)return;
+    if(language_==OutputLanguage::None || language_==OutputLanguage::PclXL)return;
+    const size_t extra=language_==OutputLanguage::PostScript&&MOBILE_PRINT_PS_FLATE ? 4096 : 0;
+    // Mono PCL5 never needs a large buffer. PS may use larger bands only
+    // when the heap reserve can be maintained. Reuse the static seed buffer
+    // for the first Deflate result instead of allocating another band.
+    const size_t caps[]={65520,32768,16384};
+    for(size_t cap: caps) {
+      if(language_==OutputLanguage::Pcl5 && cap>32768)continue;
+      if(language_==OutputLanguage::PostScript && cap>MOBILE_PRINT_C6_PS_MAX_BAND)continue;
+      rawBand_=allocateRaster(cap+extra);
+      if(rawBand_){rawCapacity_=cap;rawAllocated_=cap+extra;bandActive_=true;break;}
+    }
+  }
+  // One independent raster rectangle. RGB stays full bytes; mono crop is
+  // byte-aligned, with the rightmost pixel width clipped to page bounds.
+  bool rawBandRow(const uint8_t* p,size_t n) {
+    XlSpan span=xlNonWhite(p,n,colorPage_?3:1);
+    if(span.empty()){++bandWhite_;return emitRawBand();}
+    if(rawRows_ && (span.left<rawLeft_ || span.right>rawRight_ ||
+        (size_t(rawRows_)+1)*(rawRight_-rawLeft_)>rawCapacity_ || rawRows_>=256)) {
+      if(!emitRawBand())return false;
+    }
+    if(!rawRows_) {
+      // Add small horizontal slack to avoid a band break for every glyph edge.
+      const size_t slack=colorPage_?96:4;
+      rawLeft_=span.left>slack?span.left-slack:0;
+      rawRight_=span.right+slack<n?span.right+slack:n;
+      rawY_=uint16_t(row_-margin_);
+    }
+    const size_t rb=rawRight_-rawLeft_;
+    if(!rb || (size_t(rawRows_)+1)*rb>rawCapacity_)return fail("Raster band capacity");
+    memcpy(rawBand_+size_t(rawRows_)*rb,p+rawLeft_,rb);
+    ++rawRows_;return true;
+  }
+  bool pcl5StreamRow(const uint8_t* row,size_t rb) {
+    size_t bytes=rb;
+    uint8_t mode=0;
+#if MOBILE_PRINT_COLOR_DELTA
+    if(seedValid_ && memcmp(seed_,row,rb)==0) {
+      // Common for white/gradient rows. Avoid scanning/compressing twice.
+      packed_[0]=0;packed_[1]=row[0];mode=3;bytes=2;
+    }else {
+      size_t rle=packBits(row,rb,packed_);
+      size_t best=bytes+(colorMode_==0?0:5);
+      size_t cost=rle+(colorMode_==2?0:5);
+      if(cost<=best){mode=2;bytes=rle;best=cost;}
+      if(seedValid_) {
+        const size_t overhead=colorMode_==3?0:5;
+        // A delta which is not smaller cannot win; abort early.
+        if(best>overhead) {
+          size_t budget=best-overhead-1;
+          if(budget>rb)budget=rb;
+          size_t delta=deltaRow(row,seed_,rb,packed_,budget);
+          if(delta<=budget){mode=3;bytes=delta;}
+          else if(mode==2)bytes=packBits(row,rb,packed_);
+        }
+      }
+    }
+    if(mode!=colorMode_) {
+      if(!text(mode==0?"\033*b0M":mode==2?"\033*b2M":"\033*b3M"))return false;
+      colorMode_=mode;
+    }
+    memcpy(seed_,row,rb);seedValid_=true;
+#else
+    mode=2;bytes=packBits(row,rb,packed_);
+#endif
+    char cmd[32];int n=snprintf(cmd,sizeof(cmd),"\033*b%uW",unsigned(bytes));
+    if(n<=0||size_t(n)>=sizeof(cmd)||!write(reinterpret_cast<const uint8_t*>(cmd),size_t(n))||
+       !write(mode==0?row:packed_,bytes))return false;
+    if(mode==0)++pclRaw_;else if(mode==2)++mode2Rows_;else ++mode3Rows_;
+    return true;
+  }
+  bool pcl5Band(size_t rb,unsigned x,unsigned w) {
+#if MOBILE_PRINT_PCL5_BANDS
+    char cmd[120];
+    int n=snprintf(cmd,sizeof(cmd),"\033*p%uX\033*p%uY\033*r%uS\033*r%uT\033*r1A",x,unsigned(margin_+rawY_),w,unsigned(rawRows_));
+    if(n<=0||size_t(n)>=sizeof(cmd)||!write(reinterpret_cast<const uint8_t*>(cmd),size_t(n)))return false;
+    uint8_t current=255;
+    uint8_t mono[621];
+    for(unsigned y=0;y<rawRows_;++y) {
+      const uint8_t* row=rawBand_+size_t(y)*rb;
+      if(!colorPage_){for(size_t k=0;k<rb;++k)mono[k]=row[k]^255;row=mono;}
+      size_t rle=packBits(row,rb,packed_);
+      uint8_t mode=0;size_t bytes=rb;
+      size_t best=bytes+(current==0?0:5);
+      size_t cost=rle+(current==2?0:5);
+      if(cost<best){mode=2;bytes=rle;best=cost;}
+      if(y) {
+        size_t delta=deltaRow(row,seed_,rb,packed_,rb); // bounded; seed from prior full cropped row
+        cost=delta+(current==3?0:5);
+        if(delta<=rb && cost<best){mode=3;bytes=delta;}
+      }
+      if(mode==2)bytes=packBits(row,rb,packed_);
+      if(mode!=current) {
+        if(!text(mode==0?"\033*b0M":mode==2?"\033*b2M":"\033*b3M"))return false;
+        current=mode;
+      }
+      n=snprintf(cmd,sizeof(cmd),"\033*b%uW",unsigned(bytes));
+      if(n<=0||size_t(n)>=sizeof(cmd)||!write(reinterpret_cast<const uint8_t*>(cmd),size_t(n))||
+          !write(mode==0?row:packed_,bytes))return false;
+      memcpy(seed_,row,rb);
+      if(mode==0)++pclRaw_;else if(mode==2)++mode2Rows_;else ++mode3Rows_;
+    }
+    return text("\033*rB");
+#else
+    return false;
+#endif
+  }
+  bool psBand(size_t rb,unsigned x,unsigned w) {
+    size_t rleSize=1; // EOD byte
+    for(unsigned y=0;y<rawRows_;++y)rleSize+=packBits(rawBand_+size_t(y)*rb,rb,packed_);
+    size_t zsize=0;bool flate=false,stored=false;
+#if MOBILE_PRINT_PS_FLATE
+    uint16_t* hash=reinterpret_cast<uint16_t*>(rawBand_+rawCapacity_);
+    // Reuse the existing 14.8 KB PCL delta seed (not used by PostScript)
+    // for the compressed stream. If it overflows before the RLE limit,
+    // count the full stream and replay only when Flate still wins.
+    const size_t workCapacity=sizeof(seed_);
+    bool fit=rasterDeflate(rawBand_,size_t(rawRows_)*rb,rb,hash,[&](uint8_t c){
+      if(zsize+1>=rleSize)return false;
+      if(zsize<workCapacity)seed_[zsize]=c;
+      ++zsize;return true;
+    });
+    flate=fit && zsize<rleSize;
+    stored=flate && zsize<=workCapacity;
+#endif
+    char cmd[650];
+    unsigned bottom=height_-2*margin_-rawY_-rawRows_;
+    int n=snprintf(cmd,sizeof(cmd),
+      "gsave 18 18 translate %u 72 mul %u div %u 72 mul %u div translate %u 72 mul %u div %u 72 mul %u div scale\n"
+      "/%s setcolorspace\n/A85 currentfile /ASCII85Decode filter def\n/Rsrc A85 /%s filter def\n"
+      "<< /ImageType 1 /Width %u /Height %u /BitsPerComponent %u /Decode [%s] /ImageMatrix [%u 0 0 -%u 0 %u] /DataSource Rsrc >> image\n",
+      x,unsigned(dpi_),bottom,unsigned(dpi_),w,unsigned(dpi_),unsigned(rawRows_),unsigned(dpi_),
+      colorPage_?"DeviceRGB":"DeviceGray",flate?"FlateDecode":"RunLengthDecode",w,unsigned(rawRows_),colorPage_?8u:1u,
+      colorPage_?"0 1 0 1 0 1":"0 1",w,unsigned(rawRows_),unsigned(rawRows_));
+    if(n<=0||size_t(n)>=sizeof(cmd)||!write(reinterpret_cast<const uint8_t*>(cmd),size_t(n)))return false;
+    psTuple_=0;psTupleN_=0;psColumn_=0;
+    if(flate) {
+#if MOBILE_PRINT_PS_FLATE
+      if(stored) {
+        if(!psAscii85(seed_,zsize))return false;
+      }else {
+        if(!rasterDeflate(rawBand_,size_t(rawRows_)*rb,rb,hash,[&](uint8_t c){return psAscii85(&c,1);}))return false;
+        ++psDouble_;
+      }
+      ++psFlate_;
+#endif
+    }else {
+      for(unsigned y=0;y<rawRows_;++y) {
+        size_t count=packBits(rawBand_+size_t(y)*rb,rb,packed_);
+        if(!psAscii85(packed_,count))return false;
+      }
+      ++psRle_;
+    }
+    return psEndRaster(!flate)&&text("grestore\n");
+  }
+  bool emitRawBand() {
+    if(!rawRows_)return true;
+    const size_t rb=rawRight_-rawLeft_;
+    const unsigned x=colorPage_?rawLeft_/3:rawLeft_*8;
+    const unsigned right=colorPage_?rawRight_/3:
+      (rawRight_*8>width_-2*margin_?width_-2*margin_:rawRight_*8);
+    if(right<=x)return fail("Raster band geometry");
+    bool ok=language_==OutputLanguage::Pcl5?pcl5Band(rb,x,right-x):psBand(rb,x,right-x);
+    if(ok){++bandCount_;rawRows_=0;}
+    return ok;
+  }
+  void releaseXlBand() {
+    free(xlBand_);xlBand_=nullptr;xlCapacity_=xlUsed_=0;xlRows_=0;xlPending_=false;
+  }
+#if MOBILE_PRINT_XL_ADAPTIVE
+  size_t xlRowSize(uint8_t mode,const uint8_t* p,const uint8_t* seed,size_t n) {
+    if(mode==3)return xlDeltaBytes(p,seed,n,nullptr,65537);
+    size_t pad=(4-n%4)%4;
+    return mode==0?n+pad:packBits(p,n,packed_)+(pad?pad+1:0);
+  }
+  bool xlAppendRow(const uint8_t* p,const uint8_t* seed,size_t n) {
+    size_t cost=xlRowSize(xlMode_,p,seed,n);
+    if(cost>xlCapacity_-xlUsed_)return false;
+    uint8_t* dst=xlBand_+xlUsed_;
+    if(xlMode_==3){
+      if(xlDeltaBytes(p,seed,n,dst,xlCapacity_-xlUsed_)!=cost)return false;
+    }else{
+      size_t pad=(4-n%4)%4;
+      if(xlMode_==0){memcpy(dst,p,n);memset(dst+n,0,pad);}
+      else{
+        const size_t k=packBits(p,n,packed_);
+        memcpy(dst,packed_,k);
+        if(pad){dst[k]=uint8_t(pad-1);memset(dst+k+1,0,pad);}
+      }
+    }
+    xlUsed_+=cost;++xlRows_;return true;
+  }
+  bool xlEmitBand() {
+    if(!xlRows_)return true;
+    const uint16_t width=width_-2*margin_;
+    const uint16_t x=colorPage_?xlLeft_/3:xlLeft_*8;
+    const uint16_t right=colorPage_?xlRight_/3:
+      (xlRight_*8>width?width:xlRight_*8);
+    const uint16_t w=right-x;
+    if(!w||!xlXY(margin_+x,margin_+xlStartRow_,0x4c)||!xlOp(0x6b)||
+       !xlU8(colorPage_?2:0,0x62)||!xlU8(colorPage_?0:1,0x64)||
+       !xlU16(w,0x6c)||!xlU16(xlRows_,0x6b)||!xlXY(w,xlRows_,0x67)||!xlOp(0xb0)||
+       !xlU16(0,0x6d)||!xlU16(xlRows_,0x63)||!xlU8(xlMode_,0x65)||
+       !xlOp(0xb1)||!xlData(xlUsed_)||!write(xlBand_,xlUsed_)||!xlOp(0xb2))return false;
+    if(xlMode_==0)xlRawRows_+=xlRows_;
+    else if(xlMode_==1)xlRleRows_+=xlRows_;
+    else xlDeltaRows_+=xlRows_;
+    ++xlBands_;xlRows_=0;xlUsed_=0;
+    return true;
+  }
+  // Choose a single mode for each independent image, with one-row lookahead.
+  // DeltaRow's seed is zero in a new image and is never shared across modes.
+  uint8_t xlChooseMode(const uint8_t* first,const uint8_t* second,size_t n,size_t& cost) {
+    const uint8_t modes[]={0,1,3};
+    uint8_t best=0;cost=size_t(-1);
+    for(uint8_t m:modes){
+      size_t c=xlRowSize(m,first,nullptr,n);
+      if(second)c+=xlRowSize(m,second,first,n);
+      if(c<cost){best=m;cost=c;}
+    }
+    return best;
+  }
+  bool xlFlushPending() {
+    if(!xlPending_)return true;
+    size_t cost=0,n=xlRight_-xlLeft_;
+    xlMode_=xlChooseMode(seed_+xlLeft_,nullptr,n,cost);
+    xlPending_=false;
+    if(!xlAppendRow(seed_+xlLeft_,nullptr,n))return fail("XL single row buffer");
+    return xlEmitBand();
+  }
+  void xlStage(const uint8_t* p,size_t n,XlSpan span,uint16_t y) {
+    memcpy(seed_,p,n);
+    xlStartRow_=y;xlLeft_=span.left;xlRight_=span.right;
+    xlPending_=true;
+  }
+  bool xlAdaptiveRow(const uint8_t* p,size_t n) {
+    const XlSpan span=xlNonWhite(p,n,colorPage_?3:1);
+    const uint16_t y=row_-margin_;
+    if(span.empty()){
+      ++xlWhiteRows_;
+      return xlFlushPending()&&xlEmitBand();
+    }
+    if(xlPending_){
+      const size_t left=span.left<xlLeft_?span.left:xlLeft_;
+      const size_t right=span.right>xlRight_?span.right:xlRight_;
+      const size_t count=right-left;
+      size_t cost=0;
+      const uint8_t mode=xlChooseMode(seed_+left,p+left,count,cost);
+      if(cost<=xlCapacity_){
+        xlMode_=mode;xlLeft_=left;xlRight_=right;xlPending_=false;
+        if(!xlAppendRow(seed_+left,nullptr,count)||
+           !xlAppendRow(p+left,seed_+left,count))return fail("XL pair buffer");
+        memcpy(seed_,p,n);
+        return true;
+      }
+      if(!xlFlushPending())return false;
+    }
+    if(xlRows_){
+      if(span.left>=xlLeft_ && span.right<=xlRight_ && xlRows_<256 &&
+          xlAppendRow(p+xlLeft_,seed_+xlLeft_,xlRight_-xlLeft_)){
+        memcpy(seed_,p,n);return true;
+      }
+      if(!xlEmitBand())return false;
+    }
+    xlStage(p,n,span,y);
+    return true;
+  }
+#endif
+  bool xlEndBandPage() {
+#if MOBILE_PRINT_XL_ADAPTIVE
+    return xlFlushPending()&&xlEmitBand();
+#else
+    return false;
+#endif
+  }
   bool otherRow(const uint8_t* p,size_t n) {
+    if(bandActive_)return rawBandRow(p,n);
+#if MOBILE_PRINT_XL_ADAPTIVE
+    if(language_==OutputLanguage::PclXL && xlAdaptive_)return xlAdaptiveRow(p,n);
+#endif
     // RunLengthEncode / TIFF PackBits. XL rows have 4-byte alignment;
     // encode the padding as a separate literal run, or send uncompressed
     // if RLE is larger. Each ReadImage is one complete row.
@@ -476,11 +833,12 @@ class PwgRaster {
     bool rle=compressed<n+pad;
     if(!xlU16(line,0x6d)||!xlU16(1,0x63)||!xlU8(rle?1:0,0x65)||!xlOp(0xb1)||!xlData(rle?compressed:n+pad))return false;
     if(rle) {
+      ++xlRleRows_;
       if(!write(packed_,packed))return false;
       if(pad) {uint8_t control=uint8_t(pad-1);if(!write(&control,1)||!write(zeros,pad))return false;}
       return true;
     }
-    return write(p,n)&&write(zeros,pad);
+    ++xlRawRows_;return write(p,n)&&write(zeros,pad);
   }
   bool openPage() {
     if (urf_) {
@@ -522,6 +880,7 @@ class PwgRaster {
     previousColor_ = colorPage_;
     if (pages_ >= 1000) return fail("Too many pages");
     if(language_==OutputLanguage::None) return fail("No supported printer language selected");
+    if(!started_)initRawBand();
     if(language_!=OutputLanguage::Pcl5) return openOtherPage();
     if (!started_) {
       // HP P2015 supports PCL 5. No PDF/PostScript interpreter on the ESP32.
@@ -562,7 +921,8 @@ class PwgRaster {
     #if MOBILE_PRINT_COLOR_DELTA
     seedValid_ = false; colorMode_ = 2;
 #endif
-    return text("\033*r1A\033*b2M");
+    return bandActive_ || text("\033*r1A\033*b2M");
   }
 };
 } // namespace mobileprint
+

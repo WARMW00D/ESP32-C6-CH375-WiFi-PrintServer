@@ -1,22 +1,31 @@
 # ESP32-C6-CH375-PrintServer
 
+See [C6_LOSSLESS_TEST.md](C6_LOSSLESS_TEST.md) for the final C6 lossless test, memory limits and fallback. Future feature development targets ESP32-S3 only.
+
+## Stable version — V0.2.22
+
+PCL 5 is preferred in Auto because it was faster and required no extra RGB band buffer on the tested C6 configuration. Other supported languages remain available.
+
+See [SMART_HOME_TEST.md](SMART_HOME_TEST.md). IPP exposes cached supplies and status; BTHome v2 and USB automatic refresh are opt-in in Smart Home.
+
+
 **HP supplies:** manual EWS reads via CH375B are hardware-tested. SSP is preferred, with Device Status fallback and stale-field labels. [Diagnostics](EWS_TEST.md).
 
 > **Quiet diagnostics:** USB GET_PORT_STATUS instead of background PJL. Manual PJL available in AirPrint/IPP settings. [Test instructions](AIRPRINT_TEST.md).
 
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
-## Status — V0.2.17
+## Status — V0.2.22
 
 [Mode 3 benchmark and compatibility checks](FAST_BUS_TEST.md).
 
-Color and monochrome IPP/AirPrint raster printing on a USB printer, quiet status, and Windows IPP printing have been tested by WARMW00D on earlier test builds. Adaptive lossless PCL Mode 2/3, real USB identity and fast CH375 parallel burst writing are included. Current source release; no binary build is claimed. [PC testing instructions](AIRPRINT_TEST.md).
+Color and monochrome IPP/AirPrint raster printing on a USB printer, quiet status, and Windows IPP printing have been tested by WARMW00D on earlier test builds. Adaptive lossless PCL Mode 2/3, real USB identity and fast CH375 parallel burst writing are included. V0.2.21 successfully transferred 600 dpi color IPP jobs in all three languages and RAW jobs; V0.2.22 Auto selection of PCL 5 was confirmed. User-validated source release; no prebuilt binary. [Benchmark results](C6_LOSSLESS_TEST.md). Future features target S3 only. [PC testing instructions](AIRPRINT_TEST.md).
 
 ### Limitations
 
 - ESP32-C6 requires an external CH375B; its USB Serial/JTAG peripheral is not a printer USB Host. CH375 uses full-speed USB and 64-byte endpoint buffers; throughput depends on the bus, firmware and printer.
 - RAW/LPR forward the vendor driver's bytes unchanged. Other vendors depend on USB Printer Class compatibility and drivers capable of sending jobs through a network port.
-- IPP converts PWG Raster/URF into PCL 5, PCL XL or PostScript (Level 2): A4, mono/RGB, 300/600 dpi, one copy, one active job. No native PDF interpreter.
+- IPP converts PWG Raster/URF into PCL 5, PCL XL or PostScript (Level 3 for Flate; Level 2 compatibility option): A4, mono/RGB, 300/600 dpi, one copy, one active job. No native PDF interpreter.
 - CAPT and other proprietary host-based protocols are not converted; operation through a plain RAW/LPR bridge is not guaranteed.
 - AirPrint/URF is supported (not Apple-certified); Windows IPP automatic setup is tested; automatic OEM driver selection, WSD and Bluetooth printing are not guaranteed/implemented. ESP32-C6 supports BLE but not Classic Bluetooth/SPP.
 - No large-job spooling or full print queue. RAW/LPR block the main loop during transfer; cancellation cannot retract pages already sent.
@@ -88,22 +97,71 @@ IPP status/cancel sockets are serviced between raster rows. Existing RAW/LPR
 handlers still block the main loop during their jobs; individual USB row
 writes and the final flush can wait for the printer.
 
-**AirPrint is supported (not Apple-certified); Bluetooth and native PDF/JPEG input are not implemented.** The Android print service must rasterize PDFs. Cancellation
+**AirPrint is supported (not Apple-certified); Bluetooth printing and native PDF/JPEG input are not implemented.** BLE is for telemetry only. The Android print service must rasterize PDFs. Cancellation
 cannot retract pages already sent or printed. A completed IPP job means the
 USB transfer succeeded, not that physical paper output was confirmed.
 The portal password does not protect port 631.
 
 ## Supplies diagnostics
 
-**USB supplies status:** HP EWS XML returned all four toner percentages and page estimates on a physical USB printer using CH375B (test V0.2.15: about 0.53 s). Canon PIXMA IVEC parser support is unverified on hardware; no Canon BJL/CAPT converter is included. The portal uses its selected UI language and color-coded bars; estimated remaining pages are shown when reported by the printer. Complete CMYK readings are reported as successful even when the XML trailer is missing; the raw response and partial flag remain available. Missing fields are unknown or explicitly marked as cached. IPP/SNMP cartridge reporting is not implemented.
+**USB supplies status:** HP EWS XML returned all four toner percentages and page estimates on a physical USB printer using CH375B (test V0.2.15: about 0.53 s). Canon PIXMA IVEC parser support is unverified on hardware; no Canon BJL/CAPT converter is included. The portal uses its selected UI language and color-coded bars; estimated remaining pages are shown when reported by the printer. Complete CMYK readings are reported as successful even when the XML trailer is missing; the raw response and partial flag remain available. Missing fields are unknown or explicitly marked as cached. Cached supplies are exposed via IPP and optional BTHome BLE; SNMP toner reporting is not claimed.
 
-Open /supplies or the Supplies link on the dashboard. Manual refresh reads USB only when no print job is active. HP EWS XML prefers `info_ssp.xml` with HPLIP LF requests and falls back to Device Status when no valid numbers arrive. It uses a separate vendor-specific interface FF/01/01; Canon IVEC reads the printer bulk IN without sending a command (protocol approach from [ngxson/esp32-usb-to-airprint](https://github.com/ngxson/esp32-usb-to-airprint), MIT). No background supply polling. Unknown values remain unknown. This is diagnostic support only: Canon BJL raster printing is not implemented. See [SUPPLIES_TEST.md](SUPPLIES_TEST.md).
+Open /supplies or the Supplies link on the dashboard. Manual refresh reads USB only when no print job is active. HP EWS XML prefers `info_ssp.xml` with HPLIP LF requests and falls back to Device Status when no valid numbers arrive. It uses a separate vendor-specific interface FF/01/01; Canon IVEC reads the printer bulk IN without sending a command (protocol approach from [ngxson/esp32-usb-to-airprint](https://github.com/ngxson/esp32-usb-to-airprint), MIT). Background supply polling is off by default and can be enabled in Smart Home. Unknown values remain unknown. This is diagnostic support only: Canon BJL raster printing is not implemented. See [SUPPLIES_TEST.md](SUPPLIES_TEST.md).
 
 Menu previews reconstructed from the firmware UI (example data, not live device screenshots):
 
 ![AirPrint / IPP](Portal-airprint-EN-preview.png)
 
 ![Supplies](Portal-supplies-EN-preview.png)
+
+## Smart Home: IPP and BTHome v2
+
+The print server can act as a printer-status sensor without a custom Home Assistant component or MQTT broker. It supports two independent interfaces:
+
+| Data | IPP over Wi-Fi | BTHome v2 BLE |
+|---|---|---|
+| Printer state / job transfer | Printer state and reason attributes | Connectivity, running |
+| Paper empty / problem | Printer state reasons when USB status is known | Paper empty, problem |
+| Toner or ink level | Detected IPP markers (0–100%) | Black, Cyan, Magenta, Yellow, combined Color |
+| Estimated pages remaining | Web portal and JSON API only | Web portal and JSON API only |
+
+Available measurements depend on the USB printer and its diagnostic protocol. Job transfer is not physical page completion.
+
+### Configure the print server
+
+1. Open `http://BOARD_IP/supplies` and click **Refresh** to populate the cartridge cache.
+2. Open **Smart Home** (`http://BOARD_IP/smart-home`). IPP supplies reporting is enabled by default.
+3. Enable **BTHome BLE** if desired. Set the BLE data refresh interval (5–60 seconds, default 10).
+4. Stay with manual USB refresh (0 minutes, default) or choose automatic refresh every 15–120 minutes. Auto refresh runs only when the server is idle and the printer reports ready; it may wake the printer. Save the settings.
+
+IPP and BLE read cached measurements, not the USB printer directly. Cached levels expire after 24 hours; stale and unavailable readings remain unknown. IPP uses -2, BLE uses -1 for unknown toner levels. BLE omits paper/problem fields when USB status is unknown; receivers may retain the last reading. Check connectivity before using those values.
+
+### Home Assistant over Wi-Fi
+
+In **Settings → Devices & services**, accept the discovered printer or add the [Internet Printing Protocol (IPP)](https://www.home-assistant.io/integrations/ipp/) integration manually. Use the board's IP address, port 631 and resource `/ipp/print` (URI `ipp://BOARD_IP:631/ipp/print`). Refresh cartridges before setup so marker entities can be discovered. The server does not supply a lifetime page counter; remaining-page estimates are available in the portal and `/api/supplies`.
+
+### Home Assistant over BLE
+
+Enable the [Bluetooth integration](https://www.home-assistant.io/integrations/bluetooth/) using a compatible adapter or Bluetooth proxy within range, then accept the discovered [BTHome](https://www.home-assistant.io/integrations/bthome/) device (short advertised name `PS`, service UUID `FCD2`). The toner values are generic signed count objects (0x59), transmitted in fixed order Black, Cyan, Magenta, Yellow, Color. Rename the corresponding entities to match that order if needed. Unknown (-1) is not an empty cartridge.
+
+Advertisements are non-connectable and unencrypted; anyone within BLE range can read them. No pairing or bindkey is required. BLE is telemetry only, not a way to send print jobs. Disable BLE when not needed.
+
+### Check from a computer without Home Assistant
+
+```bash
+python tools/smart_home_smoke.py BOARD_IP --require-markers
+python -m pip install bleak
+python tools/smart_home_smoke.py --ble --seconds 60
+```
+
+A BLE-capable adapter is needed for the second check. Remove/reinsert paper to verify the paper-empty and problem flags, and compare levels with the portal. Example output (values depend on the printer):
+
+```text
+Connected=True, Paper empty=False, Problem=False, Sending job=False,
+Black=27, Cyan=45, Magenta=56, Yellow=61, Color=unknown
+```
+
+BLE telemetry was verified by WARMW00D on ESP32-S3 using a Windows PC. C6 BLE hardware and Home Assistant integration remain unverified. See [SMART_HOME_TEST.md](SMART_HOME_TEST.md) for packet details and verification.
 
 ## Printer languages (USB diagnostics)
 
@@ -121,7 +179,7 @@ Read the current printer identity without reflashing: `python tools/printer_lang
 
 On the AirPrint / IPP settings page select Auto, PCL 5, PCL XL or PostScript independently of printer manufacturer. The selected language is shown on that page, in `/api/status` (`ippOutputLanguage`, `ippLanguageSetting`) and in the job log. Choose color/duplex manually when autodetection is incomplete. Auto does not perform test printing; unsupported/unknown languages stop IPP jobs without sending printer data.
 
-PCL 5 unchanged: adaptive Mode 2/3 (RGB), Mode 2 (monochrome). PCL XL class 1.1 uses per-row RLE or uncompressed data, PostScript Level 2 uses RunLengthDecode/ASCII85. All stream rows with bounded memory. PCL XL jobs must use a consistent resolution; C6 0.2.7 was built and physically tested by WARMW00D on a USB color laser printer: all three IPP output languages produced matching color pages at 600 dpi. Other devices, duplex and Apple clients still require validation. PCL XL and PS may be substantially slower than PCL 5 for color images. RAW 9100 / LPR 515 are unchanged.
+PCL 5: continuous RGB raster, adaptive Mode 0/2/3; cropped monochrome bands when memory permits. PCL XL class 2.1 chooses Raw, RLE or DeltaRow for bounded image bands, cropping white margins and skipping white rows (class 1.1 fallback), PostScript uses cropped bands with adaptive Flate or RunLengthDecode/ASCII85 (legacy fallback when memory is insufficient). All stream rows with bounded memory. PCL XL jobs must use a consistent resolution; C6 0.2.7 was built and physically tested by WARMW00D on a USB color laser printer: all three IPP output languages produced matching color pages at 600 dpi. Other devices, duplex and Apple clients still require validation. PCL XL and PS may be substantially slower than PCL 5 for color images. RAW 9100 / LPR 515 are unchanged.
 
 To test a new encoder, select its language in the portal and run `python tools/airprint_pdf.py BOARD_IP test.pdf --dpi 600`; add `--color` for RGB. Repeat for each language. The native RAW test `tools/printer_language_smoke.py` verifies printer language support but does not exercise IPP encoders. Host tests: `bash tests/run.sh` and `bash tests/run_raster_languages.sh` (Ghostscript optional for PS interpreter check).
 
