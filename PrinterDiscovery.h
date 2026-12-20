@@ -3,6 +3,7 @@
 // No SET, no USB I/O in request handling, bounded datagrams.
 #include <stdint.h>
 #include "PrintLanguage.h"
+#include "PjlCapabilities.h"
 #include <stddef.h>
 #include <string>
 #include <vector>
@@ -95,7 +96,6 @@ inline mobileprint::OutputLanguage selectOutputLanguage(const Languages& caps, c
   if(selection && strcmp(selection,"pcl5")==0) return OutputLanguage::Pcl5;
   if(selection && strcmp(selection,"pcl6")==0) return OutputLanguage::PclXL;
   if(selection && strcmp(selection,"ps")==0) return OutputLanguage::PostScript;
-  // C6: measured PCL 5 is faster and uses less band memory.
   if(caps.pcl5 || caps.pcl) return OutputLanguage::Pcl5;
   if(caps.pclXL) return OutputLanguage::PclXL;
   if(caps.postscript) return OutputLanguage::PostScript;
@@ -154,7 +154,9 @@ inline bool parseOid(View v,Oid& o){
   }
   return !first&&!count;
 }
-struct Info {const char* model;const char* serial;const char* id;bool ready;bool busy;int status;uint32_t uptimeTicks=0;};
+struct Supply {std::string name; unsigned percent;};
+struct Extra { bool countKnown=false; uint32_t pageCount=0; std::vector<Supply> supplies; const pjlcap::Details* details=nullptr; };
+struct Info {const char* model;const char* serial;const char* id;bool ready;bool busy;int status;uint32_t uptimeTicks=0;const Extra* extra=nullptr;};
 using Trace=void(*)(uint8_t,const Oid&,bool);
 inline bool nonnegative(View v,uint32_t& val) {
   if(!v.n||v.n>4||(v.p[0]&128))return false;
@@ -208,6 +210,63 @@ inline Bytes respond(const uint8_t* data,size_t n,const Info& info,Trace trace=n
   // Printer MIB channel identity for the RAW listener (channel index 1).
   add({1,3,6,1,2,1,43,14,1,1,2,1,1},integer(11));
   add({1,3,6,1,2,1,43,14,1,1,3,1,1},str(""));
+  // Report only information tied to the attached USB device. No synthetic tray
+  // count, media path, vendor MIB, or unverified language revision.
+  if(info.ready){
+    const auto* d=info.extra?info.extra->details:nullptr;
+    uint32_t mem=d&&d->installedBytes?d->installedBytes/1024:pjlcap::memoryKiB(info.id);
+    if(mem)add({1,3,6,1,2,1,25,2,2,0},integer(mem));
+    if(d){
+      // Capacities and per-tray paper size are not available in INFO CONFIG.
+      for(unsigned j=0;j<d->inputs.size();++j){
+        unsigned i=j+1;const auto& t=d->inputs[j];
+        add({1,3,6,1,2,1,43,8,2,1,9,1,i},tlv(2,{0xfe})); // unknown (-2)
+        add({1,3,6,1,2,1,43,8,2,1,10,1,i},tlv(2,{0xfe}));
+        add({1,3,6,1,2,1,43,8,2,1,13,1,i},str(t.name.c_str()));
+      }
+      for(unsigned j=0;j<d->outputs.size();++j){
+        unsigned i=j+1;const auto& t=d->outputs[j];
+        add({1,3,6,1,2,1,43,9,2,1,4,1,i},tlv(2,{0xfe}));
+        add({1,3,6,1,2,1,43,9,2,1,5,1,i},tlv(2,{0xfe}));
+        add({1,3,6,1,2,1,43,9,2,1,7,1,i},str(t.name.c_str()));
+        add({1,3,6,1,2,1,43,9,2,1,12,1,i},str(t.kind.c_str()));
+      }
+    }
+    auto langs=languagesFromId(info.id);
+    unsigned ix=0;
+    auto interp=[&](unsigned family,const char* desc,const char* level){
+      ++ix;add({1,3,6,1,2,1,43,15,1,1,2,1,ix},integer(family));
+      add({1,3,6,1,2,1,43,15,1,1,3,1,ix},str(level));
+      add({1,3,6,1,2,1,43,15,1,1,5,1,ix},str(desc));
+    };
+    if(langs.pcl||langs.pcl5)interp(3,"PCL",langs.pcl5e?"5e":langs.pcl5c?"5c":langs.pcl5?"5":"");
+    if(langs.pclXL)interp(47,"PCL XL","");
+    if(langs.postscript)interp(6,"PostScript","");
+    if(info.extra){
+      if(info.extra->countKnown){
+        add({1,3,6,1,2,1,43,10,2,1,3,1,1},integer(7)); // impressions
+        add({1,3,6,1,2,1,43,10,2,1,4,1,1},integer(info.extra->pageCount,0x41));
+      }
+      const char* colors[]={"Black","Cyan","Magenta","Yellow","Color"};
+      const char* colorNames[]={"black","cyan","magenta","yellow",""};
+      for(unsigned k=0;k<5;++k){
+        for(const auto& l:info.extra->supplies){
+          if(l.name!=colors[k]||l.percent>100)continue;
+          unsigned i=k+1,c=k<4?i:0;
+          auto sm=[&](unsigned field,Bytes value){add({1,3,6,1,2,1,43,11,1,1,field,1,i},value);};
+          sm(2,integer(1));sm(3,integer(c));sm(4,integer(3)); // consumed
+          sm(5,integer(2)); // supply type unknown (ink/toner not guessed)
+          sm(6,str(colors[k]));sm(7,integer(19));sm(8,integer(100));sm(9,integer(l.percent));
+          if(c){
+            add({1,3,6,1,2,1,43,12,1,1,2,1,c},integer(1));
+            add({1,3,6,1,2,1,43,12,1,1,4,1,c},str(colorNames[k]));
+          }
+          break;
+        }
+      }
+      // A partial supply snapshot cannot establish the total colorant count.
+    }
+  }
   std::sort(entries.begin(),entries.end(),[](const Entry&a,const Entry&b){return a.key<b.key;});
   Bytes result,original;unsigned err=0,errIndex=0;
   std::vector<Oid> keys;
@@ -245,4 +304,3 @@ inline Bytes respond(const uint8_t* data,size_t n,const Info& info,Trace trace=n
   return response;
 }
 } // namespace printerdiscovery
-

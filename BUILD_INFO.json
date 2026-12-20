@@ -7,14 +7,14 @@
       "commit": "d514fc3beae85dd4c2b19781b93faa47bd6e996f"
     }
   },
-  "scope": "C6 PCL5-first Auto; tested V0.2.21 lossless encoders unchanged; no JPEG",
-  "hardware_tested": true,
-  "version": "V0.2.22",
-  "maintenance": "stable-source-release",
+  "scope": "Automatic PJL capabilities and cached SNMP discovery; existing print backends unchanged",
+  "hardware_tested": false,
+  "version": "V0.2.23",
+  "maintenance": "compatibility-source-release",
   "firmware_binaries_included": false,
   "latest_firmware_build_verified": false,
-  "verification": "V0.2.21 hardware logs from WARMW00D: 600 dpi RGB IPP transfers for all three languages and RAW printing. V0.2.22 Auto selection of PCL 5 verified in portal by WARMW00D; encoders and transport unchanged. Native pixel/Deflate/low-memory, priority and version tests. Full firmware build not independently reproduced here; no binary shipped. C6 BLE hardware remains unverified.",
+  "verification": "Native parser/SNMP fixtures; CH375 hardware validation and full firmware build pending. Prior V0.2.22 print engine unchanged.",
   "host_tests_passed": true,
   "build_verified": false,
-  "user_hardware_validation": "2026-12-20"
+  "user_hardware_validation": null
 }

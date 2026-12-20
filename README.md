@@ -2,7 +2,9 @@
 
 See [C6_LOSSLESS_TEST.md](C6_LOSSLESS_TEST.md) for the final C6 lossless test, memory limits and fallback. Future feature development targets ESP32-S3 only.
 
-## Stable version — V0.2.22
+## Version — V0.2.23
+
+SNMP discovery: PJL capabilities are queried 5 seconds after USB attach; cached memory, trays, languages, page count and available supplies are exposed to Windows. Disable automatic queries in Printer capabilities. Unknown values are not fabricated. New CH375B implementation is not yet hardware-validated. [PJL/SNMP](CAPABILITIES_TEST.md).
 
 PCL 5 is preferred in Auto because it was faster and required no extra RGB band buffer on the tested C6 configuration. Other supported languages remain available.
 
@@ -11,11 +13,11 @@ See [SMART_HOME_TEST.md](SMART_HOME_TEST.md). IPP exposes cached supplies and st
 
 **HP supplies:** manual EWS reads via CH375B are hardware-tested. SSP is preferred, with Device Status fallback and stale-field labels. [Diagnostics](EWS_TEST.md).
 
-> **Quiet diagnostics:** USB GET_PORT_STATUS instead of background PJL. Manual PJL available in AirPrint/IPP settings. [Test instructions](AIRPRINT_TEST.md).
+> **Quiet diagnostics:** USB GET_PORT_STATUS; separate automatic PJL capabilities queries can be disabled. Manual PJL available in AirPrint/IPP settings. [Test instructions](AIRPRINT_TEST.md).
 
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
-## Status — V0.2.22
+## Status — V0.2.23
 
 [Mode 3 benchmark and compatibility checks](FAST_BUS_TEST.md).
 
@@ -104,7 +106,7 @@ The portal password does not protect port 631.
 
 ## Supplies diagnostics
 
-**USB supplies status:** HP EWS XML returned all four toner percentages and page estimates on a physical USB printer using CH375B (test V0.2.15: about 0.53 s). Canon PIXMA IVEC parser support is unverified on hardware; no Canon BJL/CAPT converter is included. The portal uses its selected UI language and color-coded bars; estimated remaining pages are shown when reported by the printer. Complete CMYK readings are reported as successful even when the XML trailer is missing; the raw response and partial flag remain available. Missing fields are unknown or explicitly marked as cached. Cached supplies are exposed via IPP and optional BTHome BLE; SNMP toner reporting is not claimed.
+**USB supplies status:** HP EWS XML returned all four toner percentages and page estimates on a physical USB printer using CH375B (test V0.2.15: about 0.53 s). Canon PIXMA IVEC parser support is unverified on hardware; no Canon BJL/CAPT converter is included. The portal uses its selected UI language and color-coded bars; estimated remaining pages are shown when reported by the printer. Complete CMYK readings are reported as successful even when the XML trailer is missing; the raw response and partial flag remain available. Missing fields are unknown or explicitly marked as cached. Cached supplies are exposed via IPP and optional BTHome BLE; SNMP exposes available cached toner levels.
 
 Open /supplies or the Supplies link on the dashboard. Manual refresh reads USB only when no print job is active. HP EWS XML prefers `info_ssp.xml` with HPLIP LF requests and falls back to Device Status when no valid numbers arrive. It uses a separate vendor-specific interface FF/01/01; Canon IVEC reads the printer bulk IN without sending a command (protocol approach from [ngxson/esp32-usb-to-airprint](https://github.com/ngxson/esp32-usb-to-airprint), MIT). Background supply polling is off by default and can be enabled in Smart Home. Unknown values remain unknown. This is diagnostic support only: Canon BJL raster printing is not implemented. See [SUPPLIES_TEST.md](SUPPLIES_TEST.md).
 
@@ -194,7 +196,7 @@ To test a new encoder, select its language in the portal and run `python tools/a
 
 **Manufacturer's printer driver (optional, RAW port 9100)**
 
-Windows may identify a Standard TCP/IP port as **Generic Network Card**, even though the bridge exposes the real USB IEEE 1284 model via SNMP. Select the driver matching your printer manually:
+Windows may identify a Standard TCP/IP port as **Generic Network Card**, even though the bridge exposes the real USB IEEE 1284 model via SNMP. Wait for the PJL capability cache to populate, then use the automatically detected settings if available. If Windows cannot select the driver, choose the driver matching your printer manually:
 
 1. Add a printer manually using its TCP/IP address → TCP/IP Device; use the bridge IP.
 2. Select Standard TCP/IP Port, protocol **RAW**, port **9100**. Generic Network Card is acceptable.

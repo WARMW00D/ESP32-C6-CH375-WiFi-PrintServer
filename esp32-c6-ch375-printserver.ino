@@ -51,6 +51,7 @@
 #include "MobilePrint.h"
 #include "SmartHomeBle.h"
 #include "PrinterDiscovery.h"
+#include "PjlCapabilities.h"
 #include "SupplyDiag.h"
 #include "PortalLocale.h"
 #include "FirmwareVersion.h"
@@ -734,6 +735,17 @@ String supplyResult="Not queried";
 uint16_t supplyVid=0;
 uint32_t supplyUpdated=0;
 volatile uint32_t supplyGeneration=0;
+pjlcap::Cache pjlCapabilities;
+bool capabilityAuto=true;
+uint32_t capabilityGeneration=0,capabilityAttachedAt=0,capabilityLastJob=0;
+uint32_t capabilitySupplyAttempt=0;
+unsigned capabilityNext=0;
+bool capabilityCountRequested=false,capabilitySupplyRequested=false,capabilityAutoBlocked=false;
+void capabilityTick();
+void handleCapabilitySettings();
+void handleCapabilities();
+void handleCapabilityRead();
+void handleCapabilityRaw();
 uint32_t supplyCacheGeneration=0;
 void handleSupplyStatus();
 void handleSupplyRefresh();
@@ -1656,7 +1668,7 @@ button.wide{margin-top:10px;width:100%;padding:10px;background:#3b82f6;color:#ff
 
 <div class="card instructions">
   <h3>Android / iOS · IPP / AirPrint</h3>
-  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a><a class="menu-btn" href="/smart-home"><span data-ru='Умный дом'>Smart Home</span></a></div>
+  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a><a class="menu-btn" href="/capabilities"><span data-ru='Возможности принтера'>Printer capabilities</span></a><a class="menu-btn" href="/smart-home"><span data-ru='Умный дом'>Smart Home</span></a></div>
   <ol id="l_androidSteps"></ol>
 </div>
 <div class="foot">ESP32-C6 Print Server · )HTML" PRINTSERVER_VERSION R"HTML(</div>
@@ -1871,7 +1883,7 @@ small{color:#64748b}
 </form>
 <div class="card instructions">
   <h3>Android / iOS · IPP / AirPrint</h3>
-  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a><a class="menu-btn" href="/smart-home"><span data-ru='Умный дом'>Smart Home</span></a></div>
+  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a><a class="menu-btn" href="/capabilities"><span data-ru='Возможности принтера'>Printer capabilities</span></a><a class="menu-btn" href="/smart-home"><span data-ru='Умный дом'>Smart Home</span></a></div>
   <ol id="l_androidSteps"></ol>
 </div>
 <script>
@@ -1981,7 +1993,18 @@ String discoveredPrinterModel() {
 }
 
 void snmpDiscoveryTrace(uint8_t op,const printerdiscovery::Oid &key,bool found) {
-  Serial.printf("[SNMP] %s %s -> %s\n",op==0xA0?"GET":op==0xA1?"GETNEXT":"GETBULK",
+  if(capabilityAuto && printerReady && key.size()>=8 &&
+      key[0]==1 && key[1]==3 && key[2]==6 && key[3]==1 && key[4]==2 && key[5]==1 && key[6]==43){
+    const uint32_t now=millis();
+    if(key[7]==10 && (pjlCapabilities.generation!=supplyGeneration ||
+        pjlCapabilities.replies[3].state.empty()||uint32_t(now-pjlCapabilities.replies[3].at)>=60000))
+      capabilityCountRequested=true;
+    if((key[7]==11||key[7]==12) && (supplyCacheGeneration!=supplyGeneration ||
+        !supplyUpdated||uint32_t(now-supplyUpdated)>=300000) &&
+        (!capabilitySupplyAttempt||uint32_t(now-capabilitySupplyAttempt)>=300000))
+      capabilitySupplyRequested=true;
+  }
+  if(PRINTSERVER_DEBUG)Serial.printf("[SNMP] %s %s -> %s\n",op==0xA0?"GET":op==0xA1?"GETNEXT":"GETBULK",
                 printerdiscovery::oidText(key).c_str(),found?"OK":"not found");
 }
 
@@ -1996,10 +2019,28 @@ void pollPrinterDiscovery() {
   if(got!=n) return;
   String actualModel=discoveredPrinterModel();
   if(PRINTSERVER_DEBUG) Serial.printf("[SNMP] RX %d bytes from %s\n",got,discoveryUdp.remoteIP().toString().c_str());
+  printerdiscovery::Extra extra;
+  const uint32_t generation=supplyGeneration;
+  if(printerReady && pjlCapabilities.generation==generation)extra.details=&pjlCapabilities.details;
+  if(printerReady && pjlCapabilities.generation==generation &&
+      pjlCapabilities.replies[3].state=="complete")
+    extra.countKnown=pjlcap::pageCount(pjlCapabilities.replies[3].raw,extra.pageCount);
+  if(printerReady && supplyCacheGeneration==generation && supplyUpdated &&
+      uint32_t(millis()-supplyUpdated)<86400000UL){
+    for(const auto& l:supplySnapshot.levels){
+      if(l.percent<0||l.percent>100)continue;
+      if(supplyVid==0x03f0){
+        const auto* cached=hpSupplyCache.find(l.name);
+        if(!cached||cached->percent.stale)continue;
+      }
+      extra.supplies.push_back({l.name,unsigned(l.percent)});
+    }
+  }
+  if(generation!=supplyGeneration || !printerReady)extra={};
   auto reply=printerdiscovery::respond(packet,size_t(got),{
     actualModel.c_str(), printerSerial.c_str(), printerDeviceId.c_str(),
-    printerReady, mobileIpp.busy(), usbPortStatus, uint32_t(millis()/10)
-  },PRINTSERVER_DEBUG ? snmpDiscoveryTrace : nullptr);
+    printerReady, (mobileIpp.busy() || jobInProgress), usbPortStatus, uint32_t(millis()/10), &extra
+  },snmpDiscoveryTrace);
   if(!reply.empty()) {
     discoveryUdp.beginPacket(discoveryUdp.remoteIP(),discoveryUdp.remotePort());
     discoveryUdp.write(reply.data(),reply.size());
@@ -2015,6 +2056,11 @@ void refreshMobilePrintProfile() {
   bool color = mobileProfile == "color" || (mobileProfile == "auto" && cp);
   bool duplex = mobileDuplex == "on" || (mobileDuplex == "auto" &&
     (model.indexOf("p2015") >= 0 || model.indexOf("cp2025dn") >= 0 || model.indexOf("cp2025d") >= 0));
+  if(mobileDuplex=="auto" && printerReady && pjlCapabilities.generation==supplyGeneration){
+    const auto& d=pjlCapabilities.details;
+    if(d.duplex)duplex=true;
+    else if(d.configKnown&&d.variablesKnown)duplex=false;
+  }
   static String cachedLanguageId;
   static printerdiscovery::Languages capabilities;
   if(cachedLanguageId!=printerDeviceId) {
@@ -2066,7 +2112,7 @@ void handleAirPrintSettings() {
   page += "</select></label><button class='menu-btn'><span data-ru='Сохранить'>Save</span></button></form>"
     "<h2><span data-ru='Диагностика принтера'>Printer diagnostics</span></h2><p><span data-ru='Статус USB опрашивается автоматически. PJL может разбудить принтер.'>USB status is polled automatically. PJL can wake the printer.</span></p>"
     "<form action='/printer-pjl' method='POST'><button class='menu-btn'><span data-ru='Опросить PJL'>PJL status</span></button></form>"
-    "<p><a class='menu-btn' href='/supplies'><span data-ru='Расходные материалы'>Supplies</span></a></p>";
+    "<p><a class='menu-btn' href='/supplies'><span data-ru='Расходные материалы'>Supplies</span></a> <a class='menu-btn' href='/capabilities'><span data-ru='Возможности принтера'>Printer capabilities</span></a></p>";
   auto langs=printerdiscovery::languagesFromId(printerDeviceId.c_str());
   String langList=String(langs.declared.c_str());
   langList.replace("&","&amp;"); langList.replace("<","&lt;"); langList.replace(">","&gt;");
@@ -2362,6 +2408,181 @@ void handleSupplyApi(){
   configServer.send(200,"application/json; charset=utf-8",j);
 }
 
+bool capabilityIdle(){
+  return printerReady && !jobInProgress && !mobileIpp.busy() &&
+      currentLedState!=LED_STATE_PRINTING &&
+      usbPortStatus>=0 && (usbPortStatus&0x38)==0x18;
+}
+bool capabilityPjl(){
+  return printerReady && printerHasInEndpoint && printerInterfaceClass==7 &&
+      printerdiscovery::languagesFromId(printerDeviceId.c_str()).pjl;
+}
+bool capabilityRead(int i){
+  if(i<0||i>=7||!capabilityIdle()||!capabilityPjl())return false;
+  const uint32_t generation=supplyGeneration;
+  if(pjlCapabilities.generation!=generation)pjlCapabilities.reset(generation);
+  auto& r=pjlCapabilities.replies[i];r={};r.at=millis();
+  std::string command="\x1b%-12345X@PJL INFO ";
+  command+=pjlcap::categories[i];command+="\r\n\x1b%-12345X";
+  // A diagnostic uses the same endpoint toggles as normal printing, but a
+  // shorter OUT deadline. Never reset the printer on a diagnostic failure.
+  bool sent=command.size()<=printerOutMaxPacket && command.size()<=64;
+  if(sent){
+    ch375ToggleHostEndpoint(CH375_CMD_SET_ENDP7,ch375ToggleSend);
+    ch375WrUsbData((const uint8_t*)command.data(),uint8_t(command.size()));
+    sent=ch375IssueToken(printerOutEndpoint,USB_PID_OUT,1500);
+    if(sent)ch375ToggleSend=!ch375ToggleSend;
+  }
+  const uint32_t start=millis();uint32_t last=start;
+  r.state=sent?"no reply":"OUT failed";
+  uint8_t buf[64];std::string body;
+  constexpr size_t limit=4096;
+  while(sent && printerReady && generation==supplyGeneration &&
+      uint32_t(millis()-start)<4500 && uint32_t(millis()-last)<(r.raw.empty()?2500u:1000u) &&
+      r.raw.size()<limit){
+    uint8_t n=0;
+    if(!ch375DoBulkInTransfer(printerInEndpoint,buf,sizeof(buf),&n,r.raw.empty()?1000:300)){
+      r.state=r.raw.empty()?"IN timeout":"partial";break;
+    }
+    if(n){
+      r.raw.append((const char*)buf,std::min(size_t(n),limit-r.raw.size()));
+      last=millis();r.state="partial";
+      if(r.raw.find('\f')!=std::string::npos && pjlcap::body(r.raw,pjlcap::categories[i],body)){
+        r.state="complete";break;
+      }
+    }else delay(15);
+  }
+  if(!printerReady || generation!=supplyGeneration){pjlCapabilities.reset(supplyGeneration);return false;}
+  if(PRINTSERVER_DEBUG)Serial.printf("[Capabilities] INFO %s: %u bytes, %s, %lu ms\n",pjlcap::categories[i],
+      unsigned(r.raw.size()),r.state.c_str(),(unsigned long)(millis()-start));
+  if(r.state=="complete" && (i==1||i==2||i==5)){
+    pjlcap::Details d;
+    pjlcap::parseConfig(pjlCapabilities.replies[1].raw,d);
+    pjlcap::parseMemory(pjlCapabilities.replies[2].raw,d);
+    pjlcap::parseVariables(pjlCapabilities.replies[5].raw,d);
+    pjlCapabilities.details=std::move(d);
+  }
+  return r.state=="complete";
+}
+void capabilityTick(){
+  const uint32_t now=millis(),generation=supplyGeneration;
+  if(capabilityGeneration!=generation){
+    capabilityGeneration=generation;capabilityAttachedAt=now;capabilityNext=0;
+    capabilitySupplyAttempt=0;capabilityCountRequested=false;capabilitySupplyRequested=false;
+    capabilityAutoBlocked=false;
+    if(pjlCapabilities.generation!=generation)pjlCapabilities.reset(generation);
+  }
+  if(!capabilityAuto||!capabilityIdle()||uint32_t(now-capabilityAttachedAt)<5000 ||
+     (capabilityLastJob && uint32_t(now-capabilityLastJob)<10000))return;
+  if(capabilityPjl() && !capabilityAutoBlocked){
+    // Each category at most once on attach; serve pending print connections
+    // between commands. An unsuccessful read stops the automatic PJL sequence.
+    if(capabilityNext<7){
+      int i=capabilityNext++;
+      if(pjlCapabilities.replies[i].state.empty()&&!capabilityRead(i))capabilityAutoBlocked=true;
+      if(i==3)capabilityCountRequested=false;
+      return;
+    }
+    const auto& count=pjlCapabilities.replies[3];
+    if(!count.state.empty()&&uint32_t(now-count.at)<60000)capabilityCountRequested=false;
+    if(capabilityCountRequested && (count.state.empty()||uint32_t(now-count.at)>=60000)){
+      capabilityCountRequested=false;
+      if(!capabilityRead(3))capabilityAutoBlocked=true;
+      return;
+    }
+  }
+  if(capabilitySupplyRequested && supplyCacheGeneration==generation && supplyUpdated &&
+      uint32_t(now-supplyUpdated)<300000)capabilitySupplyRequested=false;
+  // Existing compatible EWS/IVEC transport; do not query unsupported printers.
+  if(capabilitySupplyRequested && (isCanonSupply() ||
+      (supplyVid==0x03f0&&supplydiag::ews(supplyInterfaces)))){
+    if((!supplyUpdated||supplyCacheGeneration!=generation||uint32_t(now-supplyUpdated)>=300000) &&
+        (!capabilitySupplyAttempt||uint32_t(now-capabilitySupplyAttempt)>=300000)){
+      capabilitySupplyRequested=false;capabilitySupplyAttempt=now;smartReadSupplies();
+    }
+  }
+}
+void handleCapabilitySettings(){
+  if(!checkPortalAuth())return;
+  capabilityAuto=configServer.hasArg("auto");
+  prefs.begin("capability",false);prefs.putBool("auto",capabilityAuto);prefs.end();
+  if(capabilityAuto){capabilityAttachedAt=millis();capabilityNext=0;capabilityAutoBlocked=false;}
+  configServer.sendHeader("Location","/capabilities");configServer.send(303);
+}
+void handleCapabilityRead(){
+  if(!checkPortalAuth())return;
+  int i=pjlcap::category(configServer.arg("category").c_str());
+  if(i<0){configServer.send(400,"text/plain","Unknown INFO category");return;}
+  if(!capabilityIdle()||!capabilityPjl()){configServer.send(409,"text/plain","Printer not ready / PJL not declared");return;}
+  capabilityRead(i);
+  configServer.sendHeader("Location","/capabilities?category="+String(pjlcap::categories[i]));configServer.send(303);
+}
+void handleCapabilityRaw(){
+  if(!checkPortalAuth())return;
+  int i=pjlcap::category(configServer.arg("category").c_str());
+  if(i<0){configServer.send(400,"text/plain","Unknown INFO category");return;}
+  if(!printerReady || pjlCapabilities.generation!=supplyGeneration ||
+      pjlCapabilities.replies[i].state.empty()){
+    configServer.send(404,"text/plain","Not queried for this device");return;
+  }
+  const auto& r=pjlCapabilities.replies[i];
+  configServer.sendHeader("X-PJL-State",r.state.c_str());
+  configServer.send(200,"application/octet-stream",String(r.raw.data(),r.raw.size()));
+}
+void handleCapabilities(){
+  if(!checkPortalAuth())return;
+  if(pjlCapabilities.generation!=supplyGeneration)pjlCapabilities.reset(supplyGeneration);
+  String page=R"CAP(<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title data-title-ru="Возможности принтера">Printer capabilities</title><style>body{font:16px system-ui;max-width:780px;margin:24px auto;padding:12px;background:#0f172a;color:#e2e8f0}a,button{display:inline-block;background:#1d4ed8;color:#fff;border:1px solid #60a5fa;border-radius:8px;padding:10px 14px;text-decoration:none;font:inherit;cursor:pointer}form{display:inline-block;margin:4px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#1e293b;padding:12px;border-radius:8px}td{padding:5px}</style><nav><a href="/"><span data-ru="Панель">Dashboard</span></a> <a href="/airprint">AirPrint / IPP</a> <a href="/supplies"><span data-ru="Расходные материалы">Supplies</span></a></nav><h2><span data-ru="Возможности принтера">Printer capabilities</span></h2><p><span data-ru="Опрос PJL может разбудить принтер. Для ручного опроса дождитесь окончания физической печати.">PJL queries may wake the printer. For manual queries wait for physical printing to finish.</span></p>)CAP";
+  page+="<form action='/capabilities/settings' method='POST'><label><input type='checkbox' name='auto' ";
+  if(capabilityAuto)page+="checked";
+  page+="><span data-ru='Автоопрос при подключении и по SNMP'>Automatic attach and SNMP refresh</span></label> <button><span data-ru='Сохранить'>Save</span></button></form>";
+  if(capabilityAutoBlocked)page+="<p><span data-ru='Автоопрос PJL остановлен после ошибки; доступен ручной опрос.'>PJL auto query stopped after a failure; manual queries remain available.</span></p>";
+  page+="<p>"+supplyHtmlEscape(discoveredPrinterModel())+"</p><pre>"+supplyHtmlEscape(printerDeviceId)+"</pre>";
+  page+="<p><span data-ru='Память по IEEE1284'>Memory from IEEE1284</span>: ";
+  auto mem=pjlcap::memoryKiB(printerDeviceId.c_str());page+=mem?String(mem)+" KiB":String("<span data-ru='Неизвестно'>Unknown</span>");page+="</p>";
+  const auto& d=pjlCapabilities.details;
+  auto list=[&](const std::vector<std::string>& values){String out;for(const auto& v:values){if(out.length())out+=", ";out+=supplyHtmlEscape(String(v.c_str()));}return out;};
+  if(d.installedBytes)page+="<p><span data-ru='Установленная память (PJL)'>Installed memory (PJL)</span>: "+String(d.installedBytes)+" B</p>";
+  if(d.availableBytes)page+="<p><span data-ru='Память PJL TOTAL / LARGEST'>PJL memory TOTAL / LARGEST</span>: "+String(d.availableBytes)+" / "+String(d.largestBytes)+" B</p>";
+  if(d.configKnown){
+    page+="<p><span data-ru='Входные лотки'>Input trays</span>: ";
+    for(const auto& t:d.inputs)page+=supplyHtmlEscape(String(t.name.c_str())+" "+t.kind.c_str())+"; ";
+    page+="</p><p><span data-ru='Выходные лотки'>Output trays</span>: ";
+    for(const auto& t:d.outputs)page+=supplyHtmlEscape(String(t.name.c_str())+" "+t.kind.c_str())+"; ";
+    page+="</p><p><span data-ru='Форматы бумаги'>Paper sizes</span>: "+list(d.papers)+"</p>";
+    page+="<p><span data-ru='Языки печати (PJL)'>PJL languages</span>: "+list(d.languages)+"</p>";
+  }
+  if(d.configKnown||d.variablesKnown)page+="<p><span data-ru='Дуплекс'>Duplex</span>: "+(d.duplex?portalLabel("Declared","Заявлен"):portalLabel("Not declared","Не заявлен"))+"</p>";
+  if(d.defaultDpi){page+="<p><span data-ru='Разрешение'>Resolution</span>: "+String(d.defaultDpi)+" dpi; ";for(auto dpi:d.resolutions)page+=String(dpi)+" ";page+="</p>";}
+  uint32_t count=0;bool countKnown=pjlcap::pageCount(pjlCapabilities.replies[3].raw,count);
+  page+="<p><span data-ru='Счётчик страниц'>Page count</span>: ";
+  page+=countKnown?String(count):String("<span data-ru='Неизвестно'>Unknown</span>");page+="</p><table>";
+  for(unsigned i=0;i<7;++i){
+    const char* cat=pjlcap::categories[i];
+    page+="<tr><td><form action='/capabilities/read' method='POST'><button name='category' value='"+String(cat)+"'>INFO "+String(cat)+"</button></form></td><td>";
+    const auto& r=pjlCapabilities.replies[i];
+    if(r.state.empty())page+="<span data-ru='Не запрашивалось'>Not queried</span>";
+    else {
+      page+=(r.state=="complete"?portalLabel("Complete","Полный ответ"):r.state=="partial"?portalLabel("Partial","Неполный ответ"):r.state=="no reply"?portalLabel("No reply","Нет ответа"):r.state=="OUT failed"?portalLabel("OUT failed","Ошибка OUT"):portalLabel("IN timeout","Таймаут IN"));
+      page+=" ("+String(r.raw.size())+" B) ";
+      page+="<a href='/capabilities?category="+String(cat)+"'><span data-ru='Ответ'>Reply</span></a> ";
+      page+="<a href='/api/capabilities?category="+String(cat)+"'>RAW</a>";
+    }
+    page+="</td></tr>";
+  }
+  page+="</table>";
+  int selected=pjlcap::category(configServer.arg("category").c_str());
+  if(selected>=0 && !pjlCapabilities.replies[selected].state.empty()){
+    const auto& r=pjlCapabilities.replies[selected];
+    page+="<h3>INFO "+String(pjlcap::categories[selected])+"</h3><pre>";
+    String raw;for(char c:r.raw){if(c=='\f')raw+="[FF]";else if(c==27)raw+="[ESC]";else if((uint8_t)c>=32||c=='\n'||c=='\r'||c=='\t')raw+=c;}
+    page+=supplyHtmlEscape(raw)+"</pre>";
+  }
+  portalFinishLocale(page,nullptr);
+  configServer.send(200,"text/html; charset=utf-8",page);
+}
+
+
 void handleManualPjlStatus() {
   if (!checkPost()) return;
   if (!printerReady || jobInProgress || mobileIpp.busy()) {
@@ -2463,6 +2684,10 @@ void webPortalBegin() {
   configServer.on("/airprint", HTTP_GET, handleAirPrintSettings);
   configServer.on("/airprint", HTTP_POST, handleAirPrintSave);
   configServer.on("/printer-pjl", HTTP_POST, handleManualPjlStatus);
+  configServer.on("/capabilities", HTTP_GET, handleCapabilities);
+  configServer.on("/capabilities/read", HTTP_POST, handleCapabilityRead);
+  configServer.on("/capabilities/settings", HTTP_POST, handleCapabilitySettings);
+  configServer.on("/api/capabilities", HTTP_GET, handleCapabilityRaw);
   configServer.on("/smart-home", HTTP_GET, handleSmartHome);
   configServer.on("/smart-home", HTTP_POST, handleSmartSave);
   configServer.on("/supplies", HTTP_GET, handleSupplyStatus);
@@ -2540,6 +2765,7 @@ void startConfigPortal() {
     smartTick();
     servePrintClients();
     serveLprClients();
+    capabilityTick();
 #ifdef ENABLE_OLED_DISPLAY
     oledUpdate();
 #endif
@@ -2629,7 +2855,7 @@ void handleRawClient(WiFiClient &client) {
   usbProfilePrint();
 
   if (jobBytes > 0) { totalJobsPrinted++; totalBytesPrinted += jobBytes; }
-  jobInProgress = false;
+  jobInProgress = false; capabilityLastJob=millis();
   recomputeIdleLedState();
 }
 
@@ -2676,14 +2902,14 @@ void handleLprClient(WiFiClient &client) {
   {
     unsigned long start = millis();
     while (millis() - start < 3000 && !client.available()) {
-      if (!client.connected()) { client.stop(); jobInProgress = false; return; }
+      if (!client.connected()) { client.stop(); jobInProgress = false; capabilityLastJob=millis(); return; }
       delay(1);
     }
     if (client.available()) cmd = client.read();
   }
   if (cmd != 0x02) {
     client.stop();
-    jobInProgress = false;
+    jobInProgress = false; capabilityLastJob=millis();
     return;
   }
   String queue;
@@ -2802,7 +3028,7 @@ void handleLprClient(WiFiClient &client) {
     ch375DoBulkOutTransfer(printerOutEndpoint, nullptr, 0);
   }
   client.stop();
-  jobInProgress = false;
+  jobInProgress = false; capabilityLastJob=millis();
   recomputeIdleLedState();
   Serial.printf("[LPR] Job завершён. Байт задания печати: %u\n", (unsigned)totalJobBytes);
   usbProfilePrint();
@@ -2829,7 +3055,7 @@ bool mobileFlush() {
 void mobileActivity(bool active) {
   jobInProgress = active;
   if (active) { usbProfileReset(); currentLedState = LED_STATE_PRINTING; }
-  else { usbProfilePrint(); recomputeIdleLedState(); }
+  else { capabilityLastJob=millis(); usbProfilePrint(); recomputeIdleLedState(); }
 }
 
 // ==================== SETUP / LOOP ====================
@@ -2888,6 +3114,7 @@ void setup() {
   }
 
   smartLoad();
+  prefs.begin("capability",true);capabilityAuto=prefs.getBool("auto",true);prefs.end();
   prefs.begin("mobileprint", true);
   airprintEnabled = prefs.getBool("air", true);
   mobileProfile = prefs.getString("profile", "auto");
@@ -2920,6 +3147,7 @@ void loop() {
   ssdpLoop();
   servePrintClients();
   serveLprClients();
+  capabilityTick();
 #ifdef ENABLE_OLED_DISPLAY
   oledUpdate();
 #endif
