@@ -3,7 +3,6 @@
 #include <stdint.h>
 #include <vector>
 #include <algorithm>
-#include <sstream>
 namespace pjlcap {
 inline constexpr const char* categories[]={"ID","CONFIG","MEMORY","PAGECOUNT","STATUS","VARIABLES","USTATUS"};
 inline int category(const std::string& s){for(int i=0;i<7;++i)if(s==categories[i])return i;return -1;}
@@ -54,8 +53,17 @@ struct Details {
   std::string paper;
 };
 inline std::vector<std::string> tokens(const std::string& b){
-  std::istringstream in(b);std::vector<std::string> v;std::string t;
-  while(in>>t && v.size()<2048)v.push_back(t);return v;
+  // PJL keywords are ASCII; match the C locale's six whitespace characters.
+  std::vector<std::string> v;
+  auto space=[](unsigned char c){return c==' ' || (c>=9 && c<=13);};
+  size_t i=0;
+  while(i<b.size() && v.size()<2048){
+    while(i<b.size() && space(b[i]))++i;
+    const size_t start=i;
+    while(i<b.size() && !space(b[i]))++i;
+    if(i>start)v.emplace_back(b,start,i-start);
+  }
+  return v;
 }
 inline bool fieldNumber(const std::vector<std::string>& v,const std::string& name,uint32_t& n){
   for(const auto& t:v)if(t.compare(0,name.size()+1,name+"=")==0)return number(t.substr(name.size()+1),n);

@@ -1,3 +1,23 @@
+## V0.2.28 — 2026-12-22 (stable source release)
+
+- Disable unconditional final USB Bulk OUT ZLP on RAW/LPR/IPP (CH375_PRINT_ZLP=0). A/B legacy mode available as CH375_PRINT_ZLP=1 in PrintFinishPolicy.h. Do not remove control transfer status packets or EWS diagnostics.
+- Synchronous OUT already completes before return; print finalizer reports current USB success without extra packet. No new job replay. RAW/LPR failed USB jobs excluded from success counters; failed LPR data receive returns nonzero ACK and closes.
+- V0.2.27 hardware test: first 600 dpi PCL5 page sent in 56.927 s, next job timed out on first packet (same ESP32 uptime). Startup RESET_ALL alone does not prevent issue. Retain startup reset while isolating finalization. Automatic PJL/USB supplies can be disabled via the existing UI for controlled tests. No changes to compression, bus timing, portal or S3.
+
+- User reports normal printing on HP CP2025 after disabling final ZLP. This is a hardware confirmation of the tested configuration, not proof of universal compatibility; full RAW/LPR/SNMP/BLE and auto-polling regression tests remain unconfirmed.
+
+## V0.2.27 — CH375 startup reset test
+
+- Based on V0.2.25. Send RESET_ALL (0x05) after bus GPIO setup, wait 200 ms, verify CHECK_EXIST with 0x5A and 0xA5, drain at most four pending startup interrupts before enabling USB Host. Retry at limited interval only if startup reset not confirmed. No subsequent automatic controller reset during ordinary printing or polling.
+- USB attach settle 100 ms, bus reset 30 ms, restore host delay 100 ms, descriptor settle 300 ms. No changes to fast bus timing, USB data transfer, raster encoders, RAW/LPR/IPP, BLE/SNMP or portal design.
+- V0.2.26 SOFT_RESET/CLEAR_HALT acknowledged on CP2025 but did not recover printing. Reverted this test including manual route. Printer also did not print directly from PC without power cycle. Hypothesis: C6 warm restart triggers printer firmware state; not proven. Native startup/IPP tests passed, physical validation pending.
+
+## V0.2.25 — 2026-12-22 (size test overlay)
+
+- Replace PJL stream tokenization and repeated decimal conversions with compact implementations. Share count-only and emitting PackBits code. Preserve printer output.
+- Pack the two static portal templates offline; reuse button styles in dynamic pages. Preserve both languages, routes, actions and overall design; keep destructive buttons visually distinct.
+- Keep all features, partition scheme, USB timing and compiler settings unchanged. Native tests passed. User V0.2.25 build: flash 1,761,348 B, globals 107,264 B (240,308 B and 4,768 B smaller than V0.2.24). All three RGB 600 dpi encoders printed successfully after printer power cycle; 51.925 s PCL5, 70.538 s PCL XL, 60.677 s PS.
+
 ## V0.2.24 — 2026-12-22 (stable source release)
 
 - Port direct cached raster feed, repeat expansion, monochrome conversion, count-only RLE and compact Flate optimizations from S3.

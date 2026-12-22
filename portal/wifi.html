@@ -1,0 +1,96 @@
+
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WiFi Setup</title>
+<style>
+body{font-family:sans-serif;max-width:360px;margin:40px auto;padding:0 16px;
+     background:#0f172a;color:#e2e8f0}
+header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:16px}
+h2{font-size:1.2rem;margin:0}
+label{display:block;margin-top:14px;font-size:.85rem;color:#94a3b8}
+input,select{width:100%;padding:10px;margin-top:6px;box-sizing:border-box;
+      background:#1e293b;border:1px solid #475569;border-radius:8px;color:#e2e8f0}
+button{margin-top:20px;width:100%;padding:12px;background:#3b82f6;color:#fff;
+       border:none;border-radius:8px;font-size:1rem;cursor:pointer}
+.chk{display:flex;align-items:center;gap:8px;margin-top:14px}
+.chk input{width:auto}
+#entFields{display:none}
+small{color:#64748b}
+#langBtn{background:#7f1d1d;border:none;color:#fecaca;padding:7px 16px;
+         border-radius:8px;cursor:pointer;font-weight:600}
+.menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}
+.menu-btn#l_submit{display:block;width:100%;margin-top:20px}
+</style></head><body>
+<header>
+  <h2>ESP32-C6 + CH375 Print Server</h2>
+  <button id="langBtn" type="button" onclick="toggleLang()">RU</button>
+</header>
+<form action="/save" method="POST">
+<label id="l_ssid">Network (SSID) <small id="scanStatus"></small></label>
+<select id="ssidSelect" onchange="document.getElementById('ssid').value=this.value">
+  <option value="" id="l_scanOpt">-- scan --</option>
+</select>
+<input type="text" name="ssid" id="ssid" placeholder="or type manually" required>
+<label id="l_pass">Password</label><input type="password" name="pass" id="pass">
+<div class="chk">
+  <input type="checkbox" name="enterprise" id="enterprise" onchange="toggleEnt()">
+  <label style="margin:0">WPA2-Enterprise</label>
+</div>
+<div id="entFields">
+  <label>Identity</label><input type="text" name="eapId">
+  <label id="l_eapUser">Username</label><input type="text" name="eapUser">
+  <label id="l_eapPass">Enterprise password</label><input type="password" name="eapPass">
+</div>
+<button class="menu-btn" type="submit" id="l_submit">Save and connect</button>
+</form>
+<div class="card instructions">
+  <h3>Android / iOS · IPP / AirPrint</h3>
+  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a><a class="menu-btn" href="/capabilities"><span data-ru='Возможности принтера'>Printer capabilities</span></a><a class="menu-btn" href="/smart-home"><span data-ru='Умный дом'>Smart Home</span></a></div>
+  <ol id="l_androidSteps"></ol>
+</div>
+<script>
+const dict = {
+  en: {ssid:"Network (SSID)", scanOpt:"-- scan --", pass:"Password",
+       eapUser:"Username", eapPass:"Enterprise password", submit:"Save and connect",
+       found:" found", scanFailed:"(scan failed)", placeholder:"or type manually"},
+  ru: {ssid:"Сеть (SSID)", scanOpt:"-- просканировать --", pass:"Пароль",
+       eapUser:"Username", eapPass:"Enterprise-пароль", submit:"Сохранить и подключиться",
+       found:" найдено", scanFailed:"(сканирование не удалось)", placeholder:"или введите вручную"}
+};
+let lang = localStorage.getItem('psLang') || 'ru';
+let lastScanCount = null;
+
+function applyLang(){
+  const d = dict[lang];
+  document.querySelectorAll("[data-ru]").forEach(function(e){if(!e.dataset.en)e.dataset.en=e.textContent;e.textContent=lang==="ru"?e.dataset.ru:e.dataset.en;});
+  document.getElementById('l_ssid').innerHTML = d.ssid + ' <small id="scanStatus"></small>';
+  document.getElementById('l_scanOpt').textContent = d.scanOpt;
+  document.getElementById('l_pass').textContent = d.pass;
+  document.getElementById('l_eapUser').textContent = d.eapUser;
+  document.getElementById('l_eapPass').textContent = d.eapPass;
+  document.getElementById('l_submit').textContent = d.submit;
+  document.getElementById('ssid').placeholder = d.placeholder;
+  document.getElementById('langBtn').textContent = lang === 'ru' ? 'EN' : 'RU';
+  const statusEl = document.getElementById('scanStatus');
+  if (statusEl && lastScanCount !== null) statusEl.textContent = '(' + lastScanCount + d.found + ')';
+}
+function toggleLang(){ lang = lang === 'ru' ? 'en' : 'ru'; localStorage.setItem('psLang', lang); applyLang(); }
+
+function toggleEnt(){
+  document.getElementById('entFields').style.display =
+    document.getElementById('enterprise').checked ? 'block' : 'none';
+}
+applyLang();
+fetch('/scan').then(r=>r.json()).then(list=>{
+  const sel = document.getElementById('ssidSelect');
+  lastScanCount = list.length;
+  const statusEl = document.getElementById('scanStatus');
+  if (statusEl) statusEl.textContent = '(' + list.length + dict[lang].found + ')';
+  list.forEach(s=>{
+    const opt = document.createElement('option');
+    opt.value = s; opt.textContent = s;
+    sel.appendChild(opt);
+  });
+}).catch(()=>{ const el = document.getElementById('scanStatus'); if (el) el.textContent = dict[lang].scanFailed; });
+</script>
+</body></html>

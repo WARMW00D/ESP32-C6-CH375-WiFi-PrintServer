@@ -1,4 +1,5 @@
 #pragma once
+#include "CompactNumbers.h"
 // Read-only SNMP discovery subset (SNMPv1/v2c GET/GETNEXT/GETBULK, public).
 // No SET, no USB I/O in request handling, bounded datagrams.
 #include <stdint.h>
@@ -163,7 +164,7 @@ inline bool nonnegative(View v,uint32_t& val) {
   val=0;while(v.n){val=(val<<8)|*v.p++;--v.n;}return true;
 }
 inline std::string oidText(const Oid& key) {
-  std::string name;for(uint32_t arc:key){if(!name.empty())name+=".";name+=std::to_string(arc);}return name;
+  std::string name;for(uint32_t arc:key){if(!name.empty())name+=".";name+=compactnum::decimal(arc);}return name;
 }
 struct Entry {Oid key;Bytes value;};
 inline Bytes respond(const uint8_t* data,size_t n,const Info& info,Trace trace=nullptr){

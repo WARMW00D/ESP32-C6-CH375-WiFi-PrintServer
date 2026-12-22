@@ -1,3 +1,2 @@
-esp32-c6-ch375-printserver — 0.2.24
-Stable source release / Стабильная версия исходников
-Сборка: C6_STREAM_ACCEL_TEST.md / Build: C6_STREAM_ACCEL_TEST.md.
+esp32-c6-ch375-printserver — V0.2.28 stable source release
+See README.md / README_ru.md and C6_NO_ZLP_TEST.md.

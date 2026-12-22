@@ -7,13 +7,13 @@
       "commit": "d514fc3beae85dd4c2b19781b93faa47bd6e996f"
     }
   },
-  "scope": "C6 lossless streaming acceleration and compile cleanup; no feature removal",
+  "scope": "Stable C6 source release: compact firmware, CH375 startup reset and no unconditional print ZLP; all features retained",
   "hardware_tested": true,
-  "version": "V0.2.24",
+  "version": "V0.2.28",
   "maintenance": "stable-source-release",
   "firmware_binaries_included": false,
   "latest_firmware_build_verified": false,
-  "verification": "WARMW00D Arduino C6 build: flash 2001656 B, globals 112032 B. HP CP2025 600 dpi RGB IPP USB transfer successful: PCL5 50.869 s, PCL XL 70.222 s, PS 56.242 s; output sizes unchanged. Native A/B and IPP framing tests passed. RAW/LPR, BLE and SNMP regression not independently re-tested on this release. No independently built firmware or binary included.",
+  "verification": "Host finalization A/B, startup, portal asset and IPP tests passed. User reports normal printing after disabling automatic final ZLP on HP CP2025. All three encoders tested on V0.2.25; measured flash 1761348 B, globals 107264 B on that build only. V0.2.28 independent Arduino build and full RAW/LPR/SNMP/BLE and automatic polling regression tests not performed.",
   "host_tests_passed": true,
   "build_verified": false,
   "user_hardware_validation": "2026-12-22"

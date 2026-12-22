@@ -2,9 +2,15 @@
 
 See [C6_LOSSLESS_TEST.md](C6_LOSSLESS_TEST.md) for the final C6 lossless test, memory limits and fallback. Future feature development targets ESP32-S3 only.
 
-## Version — V0.2.24
+## Version — V0.2.28
 
-**Stable source release:** V0.2.24 ports memory-neutral S3 raster improvements, removes release-only profiling work, and shares the Flate encoder. All existing features retained. [Test and size audit](C6_STREAM_ACCEL_TEST.md).
+**Stable source release:** disable unconditional final USB Bulk OUT ZLP for IPP, RAW and LPR (CH375_PRINT_ZLP=0). WARMW00D reports normal printing on HP CP2025 after this change. The optional legacy value 1 is available for compatibility testing. Control-transfer and EWS behavior is unchanged. [Details](C6_NO_ZLP_TEST.md).
+
+**CH375 startup:** RESET_ALL before enumeration and conservative attach/reset delays retained from V0.2.27. Startup reset alone did not resolve the second-job hang; the unsuccessful V0.2.26 Printer Class SOFT_RESET experiment is not included. [Details](C6_CH375_STARTUP_TEST.md).
+
+**Firmware size:** compact PJL parser, numeric formatting, shared RLE, packed bilingual portal templates and unified regular buttons. All features retained. User build V0.2.25: flash 1,761,348 B (86% of 2,031,616 B), globals 107,264 B; 240,308 B less flash than V0.2.24. All three 600 dpi RGB encoders tested on V0.2.25. Final V0.2.28 size and full peripheral regression tests not independently verified. [Size audit](C6_SIZE_TEST.md).
+
+**Previous stable source release:** V0.2.24 ports memory-neutral S3 raster improvements, removes release-only profiling work, and shares the Flate encoder. [Benchmarks](C6_STREAM_ACCEL_TEST.md).
 
 SNMP discovery: PJL capabilities are queried 5 seconds after USB attach; cached memory, trays, languages, page count and available supplies are exposed to Windows. Disable automatic queries in Printer capabilities. Unknown values are not fabricated. New CH375B implementation is not yet hardware-validated. [PJL/SNMP](CAPABILITIES_TEST.md).
 
@@ -19,7 +25,7 @@ See [SMART_HOME_TEST.md](SMART_HOME_TEST.md). IPP exposes cached supplies and st
 
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
-## Status — V0.2.24
+## Status — V0.2.28
 
 [Mode 3 benchmark and compatibility checks](FAST_BUS_TEST.md).
 
@@ -74,8 +80,8 @@ The endpoint is `ipp://BOARD_IP:631/ipp/print`. Input formats are `image/urf` (w
 ```powershell
 python -m pip install zeroconf pymupdf
 python tools/airprint_smoke.py --discover
-python tools/airprint_smoke.py 192.168.1.100
-python tools/airprint_pdf.py 192.168.1.100 test.pdf --color --dpi 600
+python tools/airprint_smoke.py BOARD_IP
+python tools/airprint_pdf.py BOARD_IP test.pdf --color --dpi 600
 ```
 
 The URF protocol, Bonjour discovery, monochrome/color output and streaming were tested using PC scripts and a physical USB printer on earlier test builds. Apple iOS/iPadOS/macOS printing itself has **not yet been verified on Apple hardware**. See [AIRPRINT_TEST.md](AIRPRINT_TEST.md) for troubleshooting and detailed limitations.
@@ -358,9 +364,8 @@ Board settings used during development:
    TXD strapping resistor and CS# to ground.
 2. Install the board settings above in Arduino IDE and flash the sketch.
 3. On first boot the board starts an access point called
-   `CH375-PrintServer-Setup`. Its password is unique per board (the last
-   8 hex digits of the board's MAC): it is printed in the Serial Monitor at
-   115200 baud on every boot and shown on the optional OLED. **You can print right
+   `CH375-PrintServer-Setup`. Read your board's setup password privately in the Serial Monitor at
+   115200 baud or on the optional OLED. **You can print right
    away through this access point** — connect a computer to it and add a
    network printer pointing at `192.168.4.1` (Raw port 9100 or LPR port
    515), no home WiFi required. This also works any time the board can't

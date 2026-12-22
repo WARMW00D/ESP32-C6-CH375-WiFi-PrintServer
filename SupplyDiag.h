@@ -1,4 +1,5 @@
 #pragma once
+#include "CompactNumbers.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <string>
@@ -191,7 +192,7 @@ inline size_t rangeOffset(const std::string& raw){
     return raw.size()-p; // Range is a BODY offset, never the USB byte count.
 }
 inline std::string rangeRequest(size_t offset){
-    return "GET /hp/device/info_device_status.xml HTTP/1.1\r\nHost: localhost\r\nUser-Agent: hplip\r\nConnection: close\r\nRange: bytes="+std::to_string(offset)+"-\r\n\r\n";
+    return "GET /hp/device/info_device_status.xml HTTP/1.1\r\nHost: localhost\r\nUser-Agent: hplip\r\nConnection: close\r\nRange: bytes="+compactnum::sizeDecimal(offset)+"-\r\n\r\n";
 }
 inline std::string contentRange(const std::string& raw){
     auto n=httpBodyOffset(raw);if(n==std::string::npos)return {};
@@ -261,7 +262,7 @@ inline std::string ewsSummary(const std::string& raw){
     return std::string("HTTP start=")+(xml.compare(0,5,"http/")==0?"yes":"no")+
         ", XML root="+((xml.find("<devicestatuspage")!=std::string::npos||xml.find("<suppliesstatuspage")!=std::string::npos)?"yes":"no")+
         ", XML end="+((xml.find("</devicestatuspage>")!=std::string::npos||xml.find("</suppliesstatuspage>")!=std::string::npos)?"yes":"no")+
-        ", percent="+std::to_string(percent)+", pages="+std::to_string(pages);
+        ", percent="+compactnum::decimal(percent)+", pages="+compactnum::decimal(pages);
 }
 inline bool complete(const std::string& s,bool isCanon){if(isCanon){auto p=s.find("GetStatusResponse");return p!=std::string::npos&&s.find("</cmd>",p)!=std::string::npos;}auto xml=lower(s);return xml.find("</devicestatuspage>")!=std::string::npos||xml.find("</suppliesstatuspage>")!=std::string::npos;}
 }

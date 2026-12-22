@@ -55,6 +55,8 @@
 #include "SupplyDiag.h"
 #include "PortalLocale.h"
 #include "FirmwareVersion.h"
+#include "Ch375Startup.h"
+#include "PrintFinishPolicy.h"
 #include "esp_wifi.h"
 #include "esp_eap_client.h"
 
@@ -175,8 +177,6 @@ bool oledAvailable = false;
 #define CH375_CMD_ISSUE_TOKEN    0x4F
 #define CH375_CMD_RET_SUCCESS    0x51
 
-#define CH375_USB_MODE_HOST       0x06
-#define CH375_USB_MODE_HOST_RESET 0x07
 
 #define CH375_USB_INT_SUCCESS  0x14
 #define CH375_USB_INT_CONNECT  0x15
@@ -665,17 +665,45 @@ bool ch375DoBulkInTransfer(uint8_t targetEndpoint, uint8_t *buf, uint8_t maxLen,
   return true;
 }
 
-bool ch375ResetAndGetDeviceDescriptor(USBDeviceDescriptor *result) {
-  if (!ch375ExecCommand(CH375_CMD_SET_USB_MODE, CH375_USB_MODE_HOST)) return false;
-  uint8_t status;
-  if (!ch375WaitInterrupt(status, 5000) || status != CH375_USB_INT_CONNECT) return false;
+// Cold and MCU-only restarts use the same controller reset. It is not a
+// printer-class SOFT_RESET and does not switch off the printer or USB VBUS.
+struct Ch375StartupIO {
+  void command(uint8_t cmd){ch375SendCommand(cmd);}
+  void pause(uint32_t ms){delay(ms);}
+  bool check(uint8_t value){return ch375CheckExist(value);}
+  bool irqPending(){return digitalRead(CH375_INT_PIN)==LOW;}
+  void clearIrq(){
+    ch375SendCommand(CH375_CMD_GET_STATUS);
+    const uint8_t status=ch375Receive();
+    Serial.printf("[USB] Startup: discarded stale CH375 IRQ=0x%02X\n",unsigned(status));
+  }
+  bool mode(uint8_t mode){return ch375ExecCommand(CH375_CMD_SET_USB_MODE,mode);}
+  bool waitConnect(){
+    uint8_t status=0;
+    return ch375WaitInterrupt(status,5000) && status==CH375_USB_INT_CONNECT;
+  }
+};
+static bool ch375StartupResetConfirmed=false;
+static bool ch375ResetControllerAtStartup(){
+  if(ch375StartupResetConfirmed)return true;
+  Serial.printf("[USB] CH375 RESET_ALL (0x05); wait %lu ms before probing.\n",
+                (unsigned long)ch375startup::chipResetMs);
+  Ch375StartupIO io;
+  const auto stage=ch375startup::resetController(io);
+  if(stage!=ch375startup::Stage::Done){
+    Serial.printf("[USB] CH375 startup reset verification failed, stage=%u; will retry.\n",unsigned(stage));
+    return false;
+  }
+  ch375ToggleSend=ch375ToggleReceive=false;
+  ch375StartupResetConfirmed=true;
+  Serial.println("[USB] CH375 RESET_ALL: CHECK_EXIST 5A/A5 OK; startup IRQ clear.");
+  return true;
+}
 
-  if (!ch375ExecCommand(CH375_CMD_SET_USB_MODE, CH375_USB_MODE_HOST_RESET)) return false;
-  delay(10);
-  if (!ch375ExecCommand(CH375_CMD_SET_USB_MODE, CH375_USB_MODE_HOST)) return false;
-  delay(100);
-  if (!ch375WaitInterrupt(status, 5000) || status != CH375_USB_INT_CONNECT) return false;
-  delay(200);
+bool ch375ResetAndGetDeviceDescriptor(USBDeviceDescriptor *result) {
+  if (!ch375StartupResetConfirmed) return false;
+  Ch375StartupIO io;
+  if(ch375startup::prepareAttachedDevice(io)!=ch375startup::Stage::Done)return false;
 
   if (!ch375GetDescriptor(CH375_USB_DEVICE_DESCRIPTOR)) return false;
   ch375RdUsbDataInto((uint8_t *)result, sizeof(USBDeviceDescriptor));
@@ -932,7 +960,8 @@ size_t ch375ReadConfig(uint8_t* buf,uint16_t want,uint8_t mps) {
 }
 bool initPrinter(bool verbose = true) {
   USBDeviceDescriptor devDesc;
-  if (verbose) Serial.println("[USB] Сброс шины и ожидание подключения устройства...");
+  if (verbose) Serial.printf("[USB] Сброс шины и ожидание подключения устройства... settle=%lu ms, bus reset=%lu ms, descriptor settle=%lu ms\n",
+      (unsigned long)ch375startup::connectSettleMs,(unsigned long)ch375startup::busResetMs,(unsigned long)ch375startup::descriptorSettleMs);
   if (!ch375ResetAndGetDeviceDescriptor(&devDesc)) {
     if (verbose) Serial.println("[USB] Не удалось получить Device Descriptor (таймаут или неверные данные).");
     return false;
@@ -1047,6 +1076,14 @@ void checkPrinterConnection() {
   if (millis() - lastCheckMs < CHECK_INTERVAL_MS) return;
   lastCheckMs = millis();
 
+  // If the module was unavailable at boot, complete RESET_ALL before any
+  // enumeration. Retry with a bounded interval; never reset once confirmed.
+  if (!ch375StartupResetConfirmed) {
+    if (millis()-lastEnumAttemptMs < 10000) return;
+    lastEnumAttemptMs = millis();
+    if (!ch375ResetControllerAtStartup()) return;
+    lastEnumAttemptMs = millis()-2000;
+  }
   bool alive = ch375CheckExist(0x5A);
   if (!printerReady || !alive) disconnectStreak = 0;
   if (alive && !printerReady) {
@@ -1559,376 +1596,20 @@ String jsonEscape(const String &s) {
   return out;
 }
 
-const char DASHBOARD_HTML[] PROGMEM = R"HTML(
-<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Print Server</title>
-<style>
-*{box-sizing:border-box}
-body{font-family:sans-serif;max-width:900px;margin:24px auto;padding:0 16px;
-     background:#0f172a;color:#e2e8f0}
-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:18px}
-h1{font-size:1.3rem;margin:0}
-.sub{color:#94a3b8;font-size:.85rem;margin-top:2px}
-#langBtn{background:#7f1d1d;border:none;color:#fecaca;padding:7px 16px;
-         border-radius:8px;cursor:pointer;font-weight:600}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-@media (max-width:640px){.grid{grid-template-columns:1fr}}
-.card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px 18px}
-.card h3{margin:0 0 10px;font-size:.78rem;letter-spacing:.06em;color:#94a3b8;text-transform:uppercase}
-.row{display:flex;justify-content:space-between;padding:5px 0;font-size:.92rem;border-bottom:1px solid #24324a}
-.row:last-child{border-bottom:none}
-.row span:first-child{color:#94a3b8}
-.pill{padding:2px 10px;border-radius:999px;font-size:.8rem;font-weight:600}
-.pill.ok{background:#14532d;color:#4ade80}
-.pill.bad{background:#450a0a;color:#f87171}
-.pjl{margin-top:10px;font-size:.75rem;color:#64748b;white-space:pre-wrap;font-family:monospace}
-input{width:100%;padding:9px;margin-top:6px;box-sizing:border-box;
-      background:#0f172a;border:1px solid #475569;border-radius:8px;color:#e2e8f0}
-button.wide{margin-top:10px;width:100%;padding:10px;background:#3b82f6;color:#fff;
-       border:none;border-radius:8px;font-size:.92rem;cursor:pointer}
-.hint{color:#64748b;font-size:.75rem;margin-top:6px}
-.btn{display:block;width:100%;text-align:center;margin-top:10px;padding:10px;
-      border-radius:8px;text-decoration:none;font-weight:600;border:none;
-      font-size:.92rem;cursor:pointer;font-family:inherit}
-.btn-change{background:#3b82f6;color:#fff}
-.btn-reset{background:#7f1d1d;color:#fecaca}
-.instructions{margin-top:16px}
-.instructions .grid{grid-template-columns:1fr 1fr}
-.instructions ol{padding-left:20px;font-size:.88rem;line-height:1.6}
-.instructions code{background:#0f172a;padding:1px 5px;border-radius:4px}
-.foot{color:#64748b;font-size:.78rem;margin-top:10px;text-align:center}
-.menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}
-</style></head><body>
-<header>
-  <div>
-    <h1 id="title">ESP32 Print Server</h1>
-    <div class="sub" id="subtitle">WiFi → USB bridge</div>
-  </div>
-  <button id="langBtn" onclick="toggleLang()">RU</button>
-</header>
+#include "PortalAssets.h"
+#include "PortalPacked.h"
 
-<div class="grid">
-  <div class="card">
-    <h3 id="l_printerCard">Printer</h3>
-    <div class="row"><span id="l_status">Status</span><span id="v_pStatus">-</span></div>
-    <div class="row"><span id="l_manufacturer">Manufacturer</span><span id="v_manufacturer">-</span></div>
-    <div class="row"><span id="l_model">Model</span><span id="v_model">-</span></div>
-    <div class="row"><span id="l_serial">Serial number</span><span id="v_serial">-</span></div>
-    <div class="row"><span id="l_languages">Languages</span><span id="v_languages" style="text-align:right;max-width:65%;overflow-wrap:anywhere">-</span></div>
-    <div class="row"><span id="l_ippLanguage">IPP output</span><span id="v_ippLanguage">-</span></div>
-    <div class="pjl" id="v_pjlRaw"></div>
-  </div>
-  <div class="card">
-    <h3 id="l_usbCard">USB Connection</h3>
-    <div class="row"><span id="l_status2">Status</span><span id="v_uStatus">-</span></div>
-    <div class="row"><span id="l_devAddr">Device address</span><span id="v_devAddr">-</span></div>
-    <div class="row"><span id="l_bulkOut">Bulk OUT</span><span id="v_bulkOut">-</span></div>
-    <div class="row"><span id="l_bulkIn">Bulk IN</span><span id="v_bulkIn">-</span></div>
-    <div class="row"><span id="l_pktSize">Packet size</span><span id="v_pktSize">-</span></div>
-  </div>
-  <div class="card">
-    <h3 id="l_wifiCard">Wi-Fi</h3>
-    <div class="row"><span id="l_network">Network</span><span id="v_network">-</span></div>
-    <div class="row"><span id="l_ip">IP address</span><span id="v_ip">-</span></div>
-    <div class="row"><span id="l_mac">MAC</span><span id="v_mac">-</span></div>
-    <div class="row"><span id="l_signal">Signal</span><span id="v_signal">-</span></div>
-    <a class="btn btn-change" href="/wifi" id="l_changeWifiBtn">Change WiFi settings</a>
-    <button class="btn btn-reset" onclick="resetWifi()" id="l_resetWifiBtn">Reset WiFi settings</button>
-  </div>
-  <div class="card">
-    <h3 id="l_sysCard">System</h3>
-    <div class="row"><span id="l_uptime">Uptime</span><span id="v_uptime">-</span></div>
-    <div class="row"><span id="l_freemem">Free memory</span><span id="v_freemem">-</span></div>
-    <label id="l_portalPass" style="display:block;margin-top:12px;font-size:.85rem;color:#94a3b8">Portal password</label>
-    <input type="password" id="portalPassInput" placeholder="••••••••">
-    <div class="hint" id="l_portalHint">Leave blank and save to remove protection. After setting it, the browser will ask for a login/password next time you open the portal (login: admin).</div>
-    <button class="wide" onclick="savePortalPassword()" id="l_savePass">Save password</button>
-  </div>
-</div>
-
-<div class="card instructions">
-  <h3 id="l_addCard">Adding the printer on a computer</h3>
-  <div class="grid">
-    <div>
-      <div style="font-weight:600;margin-bottom:6px" id="l_win">Windows 10 / 11</div>
-      <ol id="l_winSteps"></ol>
-    </div>
-    <div>
-      <div style="font-weight:600;margin-bottom:6px" id="l_mac">macOS</div>
-      <ol id="l_macSteps"></ol>
-    </div>
-  </div>
-  <div class="foot" id="l_footnote">Both protocols (Raw and LPR) work at the same time on this board — there is no difference in print quality.</div>
-</div>
-
-<div class="card instructions">
-  <h3>Android / iOS · IPP / AirPrint</h3>
-  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a><a class="menu-btn" href="/capabilities"><span data-ru='Возможности принтера'>Printer capabilities</span></a><a class="menu-btn" href="/smart-home"><span data-ru='Умный дом'>Smart Home</span></a></div>
-  <ol id="l_androidSteps"></ol>
-</div>
-<div class="foot">ESP32-C6 Print Server · )HTML" PRINTSERVER_VERSION R"HTML(</div>
-<script>
-const dict = {
-  en: {
-    androidSteps: ["Connect the phone to the same Wi-Fi network or the ESP32 access point.", "Search Android settings for Printing and enable the Default Print Service or Mopria Print Service.", "Open a document → Print → <b>{model}</b>. If discovery fails, add the printer by IP: <b>{ip}</b>.", "Choose A4, color or monochrome according to the printer capabilities, one copy and one-sided printing. Resolution: 300 or 600 dpi.", "For AirPrint, select the printer in iOS Print. Printing on Apple devices has not yet been verified. Bluetooth is not supported."],
-    title:"ESP32 Print Server", subtitle:"WiFi → USB bridge", printerCard:"Printer",
-    status:"Status", manufacturer:"Manufacturer", model:"Model", serial:"Serial number", languages:"Languages (CMD)", ippLanguage:"IPP output",
-    usbCard:"USB Connection", status2:"Status", devAddr:"Device address", bulkOut:"Bulk OUT",
-    bulkIn:"Bulk IN", pktSize:"Packet size", wifiCard:"Wi-Fi", network:"Network", ip:"IP address",
-    mac:"MAC", signal:"Signal", changeWifiBtn:"Change WiFi settings", resetWifiBtn:"Reset WiFi settings",
-    resetWifiConfirm:"Reset WiFi settings and restart the board? You'll need to reconnect via the setup access point.",
-    sysCard:"System", uptime:"Uptime",
-    freemem:"Free memory", portalPass:"Portal password",
-    portalHint:"Leave blank and save to remove protection. After setting it, the browser will ask for a login/password next time you open the portal (login: admin).",
-    savePass:"Save password", addCard:"Adding the printer on a computer", win:"Windows 10 / 11", mac2:"macOS",
-    footnote:"Both protocols (Raw and LPR) work at the same time on this board — there is no difference in print quality.",
-    ready:"Ready", notready:"Not ready", connected:"Connected", disconnected:"Disconnected",
-    winSteps:[
-      "First install the official driver for your printer.",
-      "Settings → Bluetooth & devices → Printers & scanners → <b>Add device</b>",
-      "Click <b>\"Add manually\"</b> → <b>\"Add a printer using a TCP/IP address or hostname\"</b>",
-      "Device type — <b>TCP/IP Device</b>, hostname/IP — <b>{ip}</b>",
-      "Protocol — <b>RAW</b> (port 9100) or <b>LPR</b> (port 515, any queue name)",
-      "If Windows won't let you pick LPR directly — add it via \"Special\", protocol LPR",
-      "<b>Leave SNMP status enabled.</b> Community: <b>public</b>; device index: <b>1</b>. Disable only if Windows incorrectly reports the printer offline.",
-      "Select the driver matching <b>your printer model</b> (or a compatible driver recommended by the manufacturer)."
-    ],
-    macSteps:[
-      "First install the official driver for your printer.",
-      "System Settings → Printers & Scanners → <b>Add Printer</b>",
-      "Switch to the <b>IP</b> tab",
-      "Protocol — <b>HP Jetdirect - Socket</b> (Raw, 9100) or <b>LPD</b> (LPR, 515)",
-      "Address — <b>{ip}</b>; for LPD, type any name into the \"Queue\" field",
-      "Under Use, pick <b>Select Software</b> → find the driver matching your printer model."
-    ]
-  },
-  ru: {
-    androidSteps: ["Подключите телефон к той же Wi-Fi сети или точке доступа ESP32.", "В настройках Android найдите «Печать» и включите стандартную службу печати или Mopria Print Service.", "Откройте документ → Печать → <b>{model}</b>. Если принтер не найден, добавьте его по IP: <b>{ip}</b>.", "Выберите A4, цветную или чёрно-белую печать по возможностям принтера, один экземпляр и одностороннюю печать. Разрешение — 300 или 600 dpi.", "Для AirPrint выберите принтер в меню «Печать» iOS. Печать на устройствах Apple пока не проверена. Bluetooth не поддерживается."],
-    title:"ESP32 Print Server", subtitle:"WiFi → USB мост", printerCard:"Принтер",
-    status:"Статус", manufacturer:"Производитель", model:"Модель", serial:"Серийный номер", languages:"Языки (CMD)", ippLanguage:"Язык IPP",
-    usbCard:"USB-подключение", status2:"Статус", devAddr:"Адрес устройства", bulkOut:"Bulk OUT",
-    bulkIn:"Bulk IN", pktSize:"Размер пакета", wifiCard:"Wi-Fi", network:"Сеть", ip:"IP-адрес",
-    mac:"MAC", signal:"Сигнал", changeWifiBtn:"Изменить настройки WiFi", resetWifiBtn:"Сбросить WiFi-настройки",
-    resetWifiConfirm:"Сбросить WiFi-настройки и перезагрузить плату? Потребуется заново подключиться через точку доступа настройки.",
-    sysCard:"Система", uptime:"Аптайм",
-    freemem:"Свободная память", portalPass:"Пароль портала",
-    portalHint:"Оставьте пустым и сохраните, чтобы убрать защиту. После установки браузер при следующем открытии портала запросит логин/пароль (логин: admin).",
-    savePass:"Сохранить пароль", addCard:"Добавление принтера на компьютере", win:"Windows 10 / 11", mac2:"macOS",
-    footnote:"Оба протокола (Raw и LPR) работают на этой плате одновременно — разницы в качестве печати нет.",
-    ready:"Готов", notready:"Не готов", connected:"Подключен", disconnected:"Отключен",
-    winSteps:[
-      "Сначала установите официальный драйвер для вашего принтера.",
-      "Параметры → Bluetooth и устройства → Принтеры и сканеры → <b>Добавить устройство</b>",
-      "Нажмите <b>«Добавить вручную»</b> → <b>«Добавить принтер по TCP/IP-адресу или имени узла»</b>",
-      "Тип устройства — <b>Устройство TCP/IP</b>, имя узла/IP — <b>{ip}</b>",
-      "Протокол — <b>RAW</b> (порт 9100) или <b>LPR</b> (порт 515, любое имя очереди)",
-      "Если Windows не даёт выбрать LPR напрямую — добавьте через «Особый», протокол LPR",
-      "<b>Оставьте опрос состояния SNMP включённым.</b> Community: <b>public</b>; индекс устройства: <b>1</b>. Отключайте только если Windows ошибочно показывает «Не в сети».",
-      "Выберите драйвер, соответствующий <b>модели вашего принтера</b> (или совместимый драйвер, рекомендованный производителем)."
-    ],
-    macSteps:[
-      "Сначала установите официальный драйвер для вашего принтера.",
-      "Системные настройки → Принтеры и сканеры → <b>Добавить принтер</b>",
-      "Перейдите на вкладку <b>IP</b>",
-      "Протокол — <b>HP Jetdirect - Socket</b> (Raw, 9100) или <b>LPD</b> (LPR, 515)",
-      "Адрес — <b>{ip}</b>; для LPD впишите любое имя в поле «Очередь»",
-      "В поле «Использовать» выберите <b>«Выбрать ПО»</b> → найдите драйвер для модели вашего принтера."
-    ]
+// Same UTF-8 HTML for every HTTP client, including identity-only clients.
+// Only one page buffer is allocated, as with the old String response.
+static void sendPortalPage(const uint8_t* packed,size_t packedSize,size_t plainSize) {
+  char* page=static_cast<char*>(malloc(plainSize));
+  if(!page){configServer.send(503,"text/plain","Not enough memory");return;}
+  if(!portalpacked::unpack(packed,packedSize,reinterpret_cast<uint8_t*>(page),plainSize)){
+    free(page);configServer.send(500,"text/plain","Invalid portal asset");return;
   }
-};
-let lang = localStorage.getItem('psLang') || 'ru';
-let lastModel = '';
-let lastIp = '-';
-
-function esc(v){
-  return String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  configServer.send_P(200,"text/html; charset=utf-8",page,plainSize);
+  free(page);
 }
-function fillSteps(listEl, steps){
-  listEl.innerHTML = '';
-  steps.forEach(s=>{
-    const li = document.createElement('li');
-    // Model comes from the printer's USB descriptor: escape before innerHTML.
-    li.innerHTML = s.replace(/{model}/g, () => esc(lastModel || (lang === "ru" ? "ваш принтер" : "your printer"))).replace(/{ip}/g, () => esc(lastIp));
-    listEl.appendChild(li);
-  });
-}
-
-function applyLang(){
-  const d = dict[lang];
-  document.querySelectorAll("[data-ru]").forEach(function(e){if(!e.dataset.en)e.dataset.en=e.textContent;e.textContent=lang==="ru"?e.dataset.ru:e.dataset.en;});
-  for (const key in d) {
-    const el = document.getElementById('l_' + key);
-    if (el && typeof d[key] === 'string') el.innerHTML = d[key];
-  }
-  document.getElementById('title').textContent = d.title;
-  document.getElementById('subtitle').textContent = d.subtitle + ' · ' + lastIp;
-  document.getElementById('langBtn').textContent = lang === 'ru' ? 'EN' : 'RU';
-  fillSteps(document.getElementById('l_winSteps'), d.winSteps);
-  fillSteps(document.getElementById('l_macSteps'), d.macSteps);
-  fillSteps(document.getElementById('l_androidSteps'), d.androidSteps);
-}
-
-function toggleLang(){ lang = lang === 'ru' ? 'en' : 'ru'; localStorage.setItem('psLang', lang); applyLang(); }
-
-function savePortalPassword(){
-  const val = document.getElementById('portalPassInput').value;
-  fetch('/portal-password', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'},
-    body:'newpass=' + encodeURIComponent(val)})
-    .then(()=>{ document.getElementById('portalPassInput').value=''; });
-}
-
-function resetWifi(){
-  if (!confirm(dict[lang].resetWifiConfirm)) return;
-  fetch('/reset-wifi', {method:'POST'});
-}
-
-function fmtUptime(s){
-  const h = Math.floor(s/3600), m = Math.floor((s%3600)/60), sec = s%60;
-  return h+'h '+m+'m '+sec+'s';
-}
-
-function refresh(){
-  fetch('/api/status').then(r=>r.json()).then(j=>{
-    const d = dict[lang];
-  document.querySelectorAll("[data-ru]").forEach(function(e){if(!e.dataset.en)e.dataset.en=e.textContent;e.textContent=lang==="ru"?e.dataset.ru:e.dataset.en;});
-    lastIp = j.ip; lastModel = j.model || '';
-    document.getElementById('subtitle').textContent = d.subtitle + ' · ' + j.ip;
-
-    document.getElementById('v_pStatus').innerHTML = j.printerReady && (j.usbPortStatus < 0 || (j.usbPortStatus & 56) === 24)
-      ? '<span class="pill ok">'+d.ready+'</span>' : '<span class="pill bad">'+d.notready+'</span>';
-    document.getElementById('v_manufacturer').textContent = j.manufacturer || '-';
-    document.getElementById('v_model').textContent = j.model || '-';
-    document.getElementById('v_serial').textContent = j.serial || '-';
-    document.getElementById('v_languages').textContent = j.languages || '-';
-    document.getElementById('v_ippLanguage').textContent = j.ippOutputLanguage || '-';
-    document.getElementById('v_pjlRaw').textContent = j.printerReady
-      ? j.printerStatus
-      : '';
-
-    document.getElementById('v_uStatus').innerHTML = j.printerReady
-      ? '<span class="pill ok">'+d.connected+'</span>' : '<span class="pill bad">'+d.disconnected+'</span>';
-    document.getElementById('v_devAddr').textContent = j.usbAddress || '-';
-    document.getElementById('v_bulkOut').textContent = j.bulkOut || '-';
-    document.getElementById('v_bulkIn').textContent = j.bulkIn || '-';
-    document.getElementById('v_pktSize').textContent = j.packetSize ? (j.packetSize + ' bytes') : '-';
-
-    document.getElementById('v_network').textContent = j.ssid || '-';
-    document.getElementById('v_ip').textContent = j.ip;
-    document.getElementById('v_mac').textContent = j.mac;
-    document.getElementById('v_signal').textContent = j.rssi + ' dBm';
-
-    document.getElementById('v_uptime').textContent = fmtUptime(j.uptime);
-    document.getElementById('v_freemem').textContent = Math.round(j.freeHeap/1024) + ' KB';
-
-    fillSteps(document.getElementById('l_winSteps'), d.winSteps);
-    fillSteps(document.getElementById('l_macSteps'), d.macSteps);
-  fillSteps(document.getElementById('l_androidSteps'), d.androidSteps);
-  }).catch(()=>{});
-}
-applyLang();
-refresh();
-setInterval(refresh, 4000);
-</script>
-</body></html>
-)HTML";
-
-const char WIFI_SETUP_HTML[] PROGMEM = R"HTML(
-<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>WiFi Setup</title>
-<style>
-body{font-family:sans-serif;max-width:360px;margin:40px auto;padding:0 16px;
-     background:#0f172a;color:#e2e8f0}
-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:16px}
-h2{font-size:1.2rem;margin:0}
-label{display:block;margin-top:14px;font-size:.85rem;color:#94a3b8}
-input,select{width:100%;padding:10px;margin-top:6px;box-sizing:border-box;
-      background:#1e293b;border:1px solid #475569;border-radius:8px;color:#e2e8f0}
-button{margin-top:20px;width:100%;padding:12px;background:#3b82f6;color:#fff;
-       border:none;border-radius:8px;font-size:1rem;cursor:pointer}
-.chk{display:flex;align-items:center;gap:8px;margin-top:14px}
-.chk input{width:auto}
-#entFields{display:none}
-small{color:#64748b}
-#langBtn{background:#7f1d1d;border:none;color:#fecaca;padding:7px 16px;
-         border-radius:8px;cursor:pointer;font-weight:600}
-.menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}
-</style></head><body>
-<header>
-  <h2>ESP32-C6 + CH375 Print Server</h2>
-  <button id="langBtn" type="button" onclick="toggleLang()">RU</button>
-</header>
-<form action="/save" method="POST">
-<label id="l_ssid">Network (SSID) <small id="scanStatus"></small></label>
-<select id="ssidSelect" onchange="document.getElementById('ssid').value=this.value">
-  <option value="" id="l_scanOpt">-- scan --</option>
-</select>
-<input type="text" name="ssid" id="ssid" placeholder="or type manually" required>
-<label id="l_pass">Password</label><input type="password" name="pass" id="pass">
-<div class="chk">
-  <input type="checkbox" name="enterprise" id="enterprise" onchange="toggleEnt()">
-  <label style="margin:0">WPA2-Enterprise</label>
-</div>
-<div id="entFields">
-  <label>Identity</label><input type="text" name="eapId">
-  <label id="l_eapUser">Username</label><input type="text" name="eapUser">
-  <label id="l_eapPass">Enterprise password</label><input type="password" name="eapPass">
-</div>
-<button type="submit" id="l_submit">Save and connect</button>
-</form>
-<div class="card instructions">
-  <h3>Android / iOS · IPP / AirPrint</h3>
-  <div class="menu-actions"><a class="menu-btn" href="/airprint"><span data-ru='AirPrint / IPP — Настройки'>AirPrint / IPP — Settings</span></a><a class="menu-btn" href="/supplies"><span data-ru='Расходники'>Supplies</span></a><a class="menu-btn" href="/capabilities"><span data-ru='Возможности принтера'>Printer capabilities</span></a><a class="menu-btn" href="/smart-home"><span data-ru='Умный дом'>Smart Home</span></a></div>
-  <ol id="l_androidSteps"></ol>
-</div>
-<script>
-const dict = {
-  en: {ssid:"Network (SSID)", scanOpt:"-- scan --", pass:"Password",
-       eapUser:"Username", eapPass:"Enterprise password", submit:"Save and connect",
-       found:" found", scanFailed:"(scan failed)", placeholder:"or type manually"},
-  ru: {ssid:"Сеть (SSID)", scanOpt:"-- просканировать --", pass:"Пароль",
-       eapUser:"Username", eapPass:"Enterprise-пароль", submit:"Сохранить и подключиться",
-       found:" найдено", scanFailed:"(сканирование не удалось)", placeholder:"или введите вручную"}
-};
-let lang = localStorage.getItem('psLang') || 'ru';
-let lastScanCount = null;
-
-function applyLang(){
-  const d = dict[lang];
-  document.querySelectorAll("[data-ru]").forEach(function(e){if(!e.dataset.en)e.dataset.en=e.textContent;e.textContent=lang==="ru"?e.dataset.ru:e.dataset.en;});
-  document.getElementById('l_ssid').innerHTML = d.ssid + ' <small id="scanStatus"></small>';
-  document.getElementById('l_scanOpt').textContent = d.scanOpt;
-  document.getElementById('l_pass').textContent = d.pass;
-  document.getElementById('l_eapUser').textContent = d.eapUser;
-  document.getElementById('l_eapPass').textContent = d.eapPass;
-  document.getElementById('l_submit').textContent = d.submit;
-  document.getElementById('ssid').placeholder = d.placeholder;
-  document.getElementById('langBtn').textContent = lang === 'ru' ? 'EN' : 'RU';
-  const statusEl = document.getElementById('scanStatus');
-  if (statusEl && lastScanCount !== null) statusEl.textContent = '(' + lastScanCount + d.found + ')';
-}
-function toggleLang(){ lang = lang === 'ru' ? 'en' : 'ru'; localStorage.setItem('psLang', lang); applyLang(); }
-
-function toggleEnt(){
-  document.getElementById('entFields').style.display =
-    document.getElementById('enterprise').checked ? 'block' : 'none';
-}
-applyLang();
-fetch('/scan').then(r=>r.json()).then(list=>{
-  const sel = document.getElementById('ssidSelect');
-  lastScanCount = list.length;
-  const statusEl = document.getElementById('scanStatus');
-  if (statusEl) statusEl.textContent = '(' + list.length + dict[lang].found + ')';
-  list.forEach(s=>{
-    const opt = document.createElement('option');
-    opt.value = s; opt.textContent = s;
-    sel.appendChild(opt);
-  });
-}).catch(()=>{ const el = document.getElementById('scanStatus'); if (el) el.textContent = dict[lang].scanFailed; });
-</script>
-</body></html>
-)HTML";
 
 // The portal password (when set) protects every page, the WiFi setup pages
 // included: otherwise anyone in the LAN could repoint the board to their own
@@ -1936,15 +1617,15 @@ fetch('/scan').then(r=>r.json()).then(list=>{
 void handleRoot() {
   if (!checkPortalAuth()) return;
   if (WiFi.status() == WL_CONNECTED) {
-    configServer.send(200, "text/html", FPSTR(DASHBOARD_HTML));
+    sendPortalPage(DASHBOARD_PACKED,sizeof(DASHBOARD_PACKED),DASHBOARD_SIZE);
   } else {
-    configServer.send(200, "text/html", FPSTR(WIFI_SETUP_HTML));
+    sendPortalPage(WIFI_PACKED,sizeof(WIFI_PACKED),WIFI_SIZE);
   }
 }
 
 void handleWifiPage() {
   if (!checkPortalAuth()) return;
-  configServer.send(200, "text/html", FPSTR(WIFI_SETUP_HTML));
+  sendPortalPage(WIFI_PACKED,sizeof(WIFI_PACKED),WIFI_SIZE);
 }
 
 void handleScan() {
@@ -2070,10 +1751,12 @@ void refreshMobilePrintProfile() {
   mobileIpp.configure(airprintEnabled, color, duplex, actualModel.c_str(), printerDeviceId.c_str(), language, capabilities.pjl);
 }
 
+static const char PORTAL_BUTTON_CSS[] PROGMEM = ".menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}";
+
 void handleAirPrintSettings() {
   if (!checkPortalAuth()) return;
   String page = "<!doctype html><html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>AirPrint / IPP</title>"
-    "<style>body{background:#121820;color:#dfe8ef;font:16px system-ui;max-width:560px;margin:32px auto;padding:16px}a{color:#8ed0ff}label{display:block;margin:20px 0}select,button{padding:10px;font:inherit}.menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}</style>"
+    "<style>body{background:#121820;color:#dfe8ef;font:16px system-ui;max-width:560px;margin:32px auto;padding:16px}a{color:#8ed0ff}label{display:block;margin:20px 0}select,button{padding:10px;font:inherit}"; page+=PORTAL_BUTTON_CSS; page+="</style>"
     "<a class='menu-btn' href='/'><span data-ru='← Панель'>← Dashboard</span></a><h1>AirPrint / IPP</h1><form action='/airprint' method='POST'><label><input type='checkbox' name='air' value='1' ";
   if (airprintEnabled) page += "checked";
   page += "> AirPrint (URF / Bonjour)</label><label><span data-ru='Цветность'>Color mode</span><br><select name='profile'>";
@@ -2300,11 +1983,11 @@ void smartTick(bool allowUsb){
 }
 void handleSmartHome(){
   if(!checkPortalAuth())return;
-  String page=R"SMART(<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title data-title-ru="Умный дом">Smart Home</title><style>body{font:16px system-ui;max-width:780px;margin:24px auto;padding:16px;background:#0f172a;color:#e2e8f0}a,button{display:inline-block;background:#1d4ed8;color:white;border:1px solid #60a5fa;border-radius:8px;padding:10px 14px;text-decoration:none;font:inherit;cursor:pointer}label{display:block;margin:16px 0}input{font:inherit}</style><nav><a href="/"><span data-ru="Панель">Dashboard</span></a> <a href="/supplies"><span data-ru="Расходные материалы">Supplies</span></a></nav><h2><span data-ru="Умный дом">Smart Home</span></h2><form method="post" action="/smart-home"><label><input type="checkbox" name="ipp" value="1" )SMART";
+  String page=R"SMART(<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title data-title-ru="Умный дом">Smart Home</title><style>body{font:16px system-ui;max-width:780px;margin:24px auto;padding:16px;background:#0f172a;color:#e2e8f0})SMART"; page+=PORTAL_BUTTON_CSS; page+=R"SMART(label{display:block;margin:16px 0}input{font:inherit}</style><nav><a class='menu-btn' href="/"><span data-ru="Панель">Dashboard</span></a> <a class='menu-btn' href="/supplies"><span data-ru="Расходные материалы">Supplies</span></a></nav><h2><span data-ru="Умный дом">Smart Home</span></h2><form method="post" action="/smart-home"><label><input type="checkbox" name="ipp" value="1" )SMART";
   if(smartIpp)page+="checked";
   page+="><span data-ru='Расходники через IPP'>IPP supplies</span></label><label><input type='checkbox' name='ble' value='1' ";
   if(smartBle)page+="checked";
-  page+="><span data-ru='BTHome BLE (открытая рассылка)'>BTHome BLE (unencrypted broadcast)</span></label><label><span data-ru='Обновление BLE, сек (5–60)'>BLE refresh, seconds (5–60)</span> <input type='number' name='seconds' min='5' max='60' value='"+String(smartSeconds)+"'></label><label><span data-ru='Автоопрос USB, мин (0 — выкл.; 15–120)'>USB auto refresh, min (0 = off; 15–120)</span> <input type='number' name='minutes' min='0' max='120' value='"+String(smartMinutes)+"'></label><p><span data-ru='Автоопрос может разбудить принтер. IPP и BLE читают только кеш.'>Auto refresh may wake the printer. IPP and BLE only read cached values.</span></p><button><span data-ru='Сохранить'>Save</span></button></form>";
+  page+="><span data-ru='BTHome BLE (открытая рассылка)'>BTHome BLE (unencrypted broadcast)</span></label><label><span data-ru='Обновление BLE, сек (5–60)'>BLE refresh, seconds (5–60)</span> <input type='number' name='seconds' min='5' max='60' value='"+String(smartSeconds)+"'></label><label><span data-ru='Автоопрос USB, мин (0 — выкл.; 15–120)'>USB auto refresh, min (0 = off; 15–120)</span> <input type='number' name='minutes' min='0' max='120' value='"+String(smartMinutes)+"'></label><p><span data-ru='Автоопрос может разбудить принтер. IPP и BLE читают только кеш.'>Auto refresh may wake the printer. IPP and BLE only read cached values.</span></p><button class='menu-btn'><span data-ru='Сохранить'>Save</span></button></form>";
   portalFinishLocale(page,nullptr);
   configServer.send(200,"text/html; charset=utf-8",page);
 }
@@ -2342,7 +2025,7 @@ void handleSupplyProbe(){
 }
 void handleSupplyStatus(){
   if(!checkPortalAuth())return;
-  String page="<!doctype html><html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title data-title-ru='Расходные материалы'>Supplies</title><style>body{font:16px system-ui;max-width:780px;margin:24px auto;padding:12px;background:#0f172a;color:#e2e8f0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#1e293b;padding:12px;border-radius:8px}progress{appearance:none;-webkit-appearance:none;width:160px;max-width:42vw;height:13px;border:1px solid #94a3b8;border-radius:4px;overflow:hidden;vertical-align:middle;background:#334155;--ink:#64748b}progress::-webkit-progress-bar{background:#334155}progress::-webkit-progress-value{background:var(--ink)}progress::-moz-progress-bar{background:var(--ink)}progress.k{--ink:#030712;border-color:#94a3b8;background:#94a3b8}progress.k::-webkit-progress-bar{background:#94a3b8}progress.c{--ink:#22d3ee}progress.m{--ink:#e879f9}progress.y{--ink:#facc15}progress.color{--ink:linear-gradient(90deg,#22d3ee,#e879f9,#facc15)}.menu-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 12px}.menu-btn,.menu-btn:visited{display:inline-block;padding:10px 14px;border:1px solid #60a5fa;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font:600 .9rem system-ui;cursor:pointer}.menu-btn:hover,.menu-btn:focus-visible{background:#1e40af;outline:2px solid #93c5fd;outline-offset:2px}</style><nav class='menu-actions'><a class='menu-btn' href='/'><span data-ru='Панель'>Dashboard</span></a><a class='menu-btn' href='/airprint'>AirPrint / IPP</a></nav><h2><span data-ru='Расходные материалы'>Supplies</span></h2><form action='/supplies-refresh' method='POST'><button class='menu-btn'><span data-ru='Обновить'>Refresh</span></button></form><p><span data-ru='По умолчанию ручной опрос USB; автоопрос настраивается в «Умный дом». Может разбудить принтер.'>Manual USB read by default; auto refresh in Smart Home. May wake printer.</span></p>";
+  String page="<!doctype html><html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title data-title-ru='Расходные материалы'>Supplies</title><style>body{font:16px system-ui;max-width:780px;margin:24px auto;padding:12px;background:#0f172a;color:#e2e8f0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#1e293b;padding:12px;border-radius:8px}progress{appearance:none;-webkit-appearance:none;width:160px;max-width:42vw;height:13px;border:1px solid #94a3b8;border-radius:4px;overflow:hidden;vertical-align:middle;background:#334155;--ink:#64748b}progress::-webkit-progress-bar{background:#334155}progress::-webkit-progress-value{background:var(--ink)}progress::-moz-progress-bar{background:var(--ink)}progress.k{--ink:#030712;border-color:#94a3b8;background:#94a3b8}progress.k::-webkit-progress-bar{background:#94a3b8}progress.c{--ink:#22d3ee}progress.m{--ink:#e879f9}progress.y{--ink:#facc15}progress.color{--ink:linear-gradient(90deg,#22d3ee,#e879f9,#facc15)}"; page+=PORTAL_BUTTON_CSS; page+="</style><nav class='menu-actions'><a class='menu-btn' href='/'><span data-ru='Панель'>Dashboard</span></a><a class='menu-btn' href='/airprint'>AirPrint / IPP</a></nav><h2><span data-ru='Расходные материалы'>Supplies</span></h2><form action='/supplies-refresh' method='POST'><button class='menu-btn'><span data-ru='Обновить'>Refresh</span></button></form><p><span data-ru='По умолчанию ручной опрос USB; автоопрос настраивается в «Умный дом». Может разбудить принтер.'>Manual USB read by default; auto refresh in Smart Home. May wake printer.</span></p>";
   page+="<p>"+portalStatusLabel(supplyCacheValid()?supplyResult:String("Not queried"))+"</p>";
   if(supplyCacheValid()){
     for(const auto& l:supplySnapshot.levels){
@@ -2528,10 +2211,10 @@ void handleCapabilityRaw(){
 void handleCapabilities(){
   if(!checkPortalAuth())return;
   if(pjlCapabilities.generation!=supplyGeneration)pjlCapabilities.reset(supplyGeneration);
-  String page=R"CAP(<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title data-title-ru="Возможности принтера">Printer capabilities</title><style>body{font:16px system-ui;max-width:780px;margin:24px auto;padding:12px;background:#0f172a;color:#e2e8f0}a,button{display:inline-block;background:#1d4ed8;color:#fff;border:1px solid #60a5fa;border-radius:8px;padding:10px 14px;text-decoration:none;font:inherit;cursor:pointer}form{display:inline-block;margin:4px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#1e293b;padding:12px;border-radius:8px}td{padding:5px}</style><nav><a href="/"><span data-ru="Панель">Dashboard</span></a> <a href="/airprint">AirPrint / IPP</a> <a href="/supplies"><span data-ru="Расходные материалы">Supplies</span></a></nav><h2><span data-ru="Возможности принтера">Printer capabilities</span></h2><p><span data-ru="Опрос PJL может разбудить принтер. Для ручного опроса дождитесь окончания физической печати.">PJL queries may wake the printer. For manual queries wait for physical printing to finish.</span></p>)CAP";
+  String page=R"CAP(<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title data-title-ru="Возможности принтера">Printer capabilities</title><style>body{font:16px system-ui;max-width:780px;margin:24px auto;padding:12px;background:#0f172a;color:#e2e8f0})CAP"; page+=PORTAL_BUTTON_CSS; page+=R"CAP(form{display:inline-block;margin:4px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#1e293b;padding:12px;border-radius:8px}td{padding:5px}</style><nav><a class='menu-btn' href="/"><span data-ru="Панель">Dashboard</span></a> <a class='menu-btn' href="/airprint">AirPrint / IPP</a> <a class='menu-btn' href="/supplies"><span data-ru="Расходные материалы">Supplies</span></a></nav><h2><span data-ru="Возможности принтера">Printer capabilities</span></h2><p><span data-ru="Опрос PJL может разбудить принтер. Для ручного опроса дождитесь окончания физической печати.">PJL queries may wake the printer. For manual queries wait for physical printing to finish.</span></p>)CAP";
   page+="<form action='/capabilities/settings' method='POST'><label><input type='checkbox' name='auto' ";
   if(capabilityAuto)page+="checked";
-  page+="><span data-ru='Автоопрос при подключении и по SNMP'>Automatic attach and SNMP refresh</span></label> <button><span data-ru='Сохранить'>Save</span></button></form>";
+  page+="><span data-ru='Автоопрос при подключении и по SNMP'>Automatic attach and SNMP refresh</span></label> <button class='menu-btn'><span data-ru='Сохранить'>Save</span></button></form>";
   if(capabilityAutoBlocked)page+="<p><span data-ru='Автоопрос PJL остановлен после ошибки; доступен ручной опрос.'>PJL auto query stopped after a failure; manual queries remain available.</span></p>";
   page+="<p>"+supplyHtmlEscape(discoveredPrinterModel())+"</p><pre>"+supplyHtmlEscape(printerDeviceId)+"</pre>";
   page+="<p><span data-ru='Память по IEEE1284'>Memory from IEEE1284</span>: ";
@@ -2555,14 +2238,14 @@ void handleCapabilities(){
   page+=countKnown?String(count):String("<span data-ru='Неизвестно'>Unknown</span>");page+="</p><table>";
   for(unsigned i=0;i<7;++i){
     const char* cat=pjlcap::categories[i];
-    page+="<tr><td><form action='/capabilities/read' method='POST'><button name='category' value='"+String(cat)+"'>INFO "+String(cat)+"</button></form></td><td>";
+    page+="<tr><td><form action='/capabilities/read' method='POST'><button class='menu-btn' name='category' value='"+String(cat)+"'>INFO "+String(cat)+"</button></form></td><td>";
     const auto& r=pjlCapabilities.replies[i];
     if(r.state.empty())page+="<span data-ru='Не запрашивалось'>Not queried</span>";
     else {
       page+=(r.state=="complete"?portalLabel("Complete","Полный ответ"):r.state=="partial"?portalLabel("Partial","Неполный ответ"):r.state=="no reply"?portalLabel("No reply","Нет ответа"):r.state=="OUT failed"?portalLabel("OUT failed","Ошибка OUT"):portalLabel("IN timeout","Таймаут IN"));
       page+=" ("+String(r.raw.size())+" B) ";
-      page+="<a href='/capabilities?category="+String(cat)+"'><span data-ru='Ответ'>Reply</span></a> ";
-      page+="<a href='/api/capabilities?category="+String(cat)+"'>RAW</a>";
+      page+="<a class='menu-btn' href='/capabilities?category="+String(cat)+"'><span data-ru='Ответ'>Reply</span></a> ";
+      page+="<a class='menu-btn' href='/api/capabilities?category="+String(cat)+"'>RAW</a>";
     }
     page+="</td></tr>";
   }
@@ -2799,6 +2482,19 @@ void startConfigPortal() {
   }
 }
 
+// Bulk OUT is synchronous on CH375: all data is already sent, so a flush
+// need not create another USB packet. Keep the legacy ZLP only for A/B.
+bool finishPrinterJob() {
+  const bool ok=printfinish::finish(printerReady,[](){
+    return ch375DoBulkOutTransfer(printerOutEndpoint,nullptr,0);
+  });
+  if (printerReady && !ok) {
+    printerReady=false;
+    Serial.println("[USB] Final ZLP failed.");
+  }
+  return ok;
+}
+
 // ==================== TCP: RAW ====================
 
 void handleRawClient(WiFiClient &client) {
@@ -2836,21 +2532,16 @@ void handleRawClient(WiFiClient &client) {
   }
   client.stop();
 
-  if (printerReady) {
-    if (ch375DoBulkOutTransfer(printerOutEndpoint, nullptr, 0)) {
-      Serial.println("[RAW] Отправлен завершающий пакет нулевой длины (ZLP).");
-    } else {
-      Serial.println("[RAW] Не удалось отправить ZLP — принтер может не завершить задание.");
-    }
-  }
+  const bool usbOk=finishPrinterJob();
+  Serial.printf("[USB] RAW finish: auto ZLP=%u, USB=%s\n",unsigned(printfinish::autoZlp),usbOk?"OK":"failed");
 
   unsigned long elapsedMs = millis() - jobStartMs;
-  float kbPerSec = elapsedMs > 0 ? (jobBytes / 1024.0f) / (elapsedMs / 1000.0f) : 0;
+  const uint64_t kbPerSec10=compactnum::kibPerSecond10(uint32_t(jobBytes),uint32_t(elapsedMs));
   Serial.printf("[RAW] Клиент отключился. Job: %u байт.\n", (unsigned)jobBytes);
-  Serial.printf("[RAW] Время передачи: %lu мс (%.1f КБ/с).\n", elapsedMs, kbPerSec);
+  Serial.printf("[RAW] Время передачи: %lu мс (%llu.%u КБ/с).\n", elapsedMs, (unsigned long long)(kbPerSec10/10),unsigned(kbPerSec10%10));
   usbProfilePrint();
 
-  if (jobBytes > 0) { totalJobsPrinted++; totalBytesPrinted += jobBytes; }
+  if (usbOk && jobBytes > 0) { totalJobsPrinted++; totalBytesPrinted += jobBytes; }
   jobInProgress = false; capabilityLastJob=millis();
   recomputeIdleLedState();
 }
@@ -3008,6 +2699,11 @@ void handleLprClient(WiFiClient &client) {
         }
         if (!streaming && remaining <= 0) break;
       }
+      if (!printerReady) {
+        const uint8_t error=1;
+        client.write(&error,1);
+        break;
+      }
       Serial.printf("[LPR] Data file принят: %u байт.\n", (unsigned)received);
 
       unsigned long tstart = millis();
@@ -3020,9 +2716,8 @@ void handleLprClient(WiFiClient &client) {
     }
   }
 
-  if (printerReady) {
-    ch375DoBulkOutTransfer(printerOutEndpoint, nullptr, 0);
-  }
+  const bool usbOk=finishPrinterJob();
+  Serial.printf("[USB] LPR finish: auto ZLP=%u, USB=%s\n",unsigned(printfinish::autoZlp),usbOk?"OK":"failed");
   client.stop();
   jobInProgress = false; capabilityLastJob=millis();
   recomputeIdleLedState();
@@ -3030,7 +2725,7 @@ void handleLprClient(WiFiClient &client) {
   usbProfilePrint();
   Serial.println("[LPR] Соединение закрыто.");
 
-  if (totalJobBytes > 0) { totalJobsPrinted++; totalBytesPrinted += totalJobBytes; }
+  if (usbOk && totalJobBytes > 0) { totalJobsPrinted++; totalBytesPrinted += totalJobBytes; }
 }
 
 void serveLprClients() {
@@ -3046,11 +2741,14 @@ void serveLprClients() {
 bool mobileWrite(const uint8_t *data, size_t len) { return sendToPrinter(data, len); }
 bool mobileReady() { return printerReady && !jobInProgress && (usbPortStatus < 0 || (usbPortStatus & 0x38) == 0x18); }
 bool mobileFlush() {
-  return printerReady && ch375DoBulkOutTransfer(printerOutEndpoint, nullptr, 0);
+  return finishPrinterJob();
 }
 void mobileActivity(bool active) {
   jobInProgress = active;
-  if (active) { usbProfileReset(); currentLedState = LED_STATE_PRINTING; }
+  if (active) {
+    usbProfileReset(); currentLedState = LED_STATE_PRINTING;
+    Serial.printf("[USB] IPP stream: auto ZLP=%u\n",unsigned(printfinish::autoZlp));
+  }
   else { capabilityLastJob=millis(); usbProfilePrint(); recomputeIdleLedState(); }
 }
 
@@ -3095,7 +2793,7 @@ void setup() {
 #endif
 
   Serial.println("[USB] Проверяем связь с CH375 (параллельный режим)...");
-  {
+  if (ch375ResetControllerAtStartup()) {
     uint8_t testByte = 0x5A;
     ch375SendCommand(CH375_CMD_CHECK_EXIST);
     ch375SendData(testByte);

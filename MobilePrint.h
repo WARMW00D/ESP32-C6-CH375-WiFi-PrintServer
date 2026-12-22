@@ -1,4 +1,5 @@
 #pragma once
+#include "CompactNumbers.h"
 // IPP/AirPrint endpoint. No Apple/Mopria certification.
 #include <WiFi.h>
 #include <ESPmDNS.h>
@@ -170,7 +171,7 @@ class Server {
   }
   void appendJob(Response &r, const Job &j) {
     r.group(2); r.integer("job-id", j.id);
-    r.text(0x45, "job-uri", uri() + "/jobs/" + std::to_string(j.id));
+    r.text(0x45, "job-uri", uri() + "/jobs/" + compactnum::decimal(j.id));
     r.text(0x45, "job-printer-uri", uri());
     r.text(0x42, "job-name", j.name); r.text(0x42, "job-originating-user-name", j.user);
     r.integer("job-state", j.state, 0x23); r.text(0x44, "job-state-reasons", j.reason);

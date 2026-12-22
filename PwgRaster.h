@@ -51,6 +51,42 @@ inline uint32_t be32(const uint8_t *p) {
 // PCL compression method 2 (TIFF PackBits). Control byte 0..127 means
 // 1..128 literal bytes follow; 129..255 means repeat the next byte
 // 257-control times (2..128). Output never exceeds n + ceil(n / 128).
+#ifndef MOBILE_PRINT_COMPACT_PACKBITS
+#define MOBILE_PRINT_COMPACT_PACKBITS 1
+#endif
+#if MOBILE_PRINT_COMPACT_PACKBITS
+inline __attribute__((noinline)) size_t packBitsImpl(const uint8_t *in, size_t n, uint8_t *out) {
+  size_t i = 0, o = 0;
+  while (i < n) {
+    size_t run = 1;
+    while (i + run < n && run < 128 && in[i + run] == in[i]) ++run;
+    if (run >= 2) {
+      if (out) { out[o] = uint8_t(257 - run); out[o+1] = in[i]; }
+      o += 2;
+      i += run;
+      continue;
+    }
+    // Literal block: stop before a run of three equal bytes (cheaper as a run).
+    const size_t start = i;
+    size_t len = 0;
+    while (i < n && len < 128) {
+      if (i + 2 < n && in[i] == in[i + 1] && in[i] == in[i + 2]) break;
+      ++i; ++len;
+    }
+    if (out) { out[o] = uint8_t(len - 1); memcpy(out + o + 1, in + start, len); }
+    o += 1 + len;
+  }
+  return o;
+}
+
+inline size_t packBits(const uint8_t* in,size_t n,uint8_t* out) {
+  return packBitsImpl(in,n,out);
+}
+inline size_t packBitsSize(const uint8_t* in,size_t n) {
+  return packBitsImpl(in,n,nullptr);
+}
+
+#else
 template<bool Emit> inline size_t packBitsImpl(const uint8_t *in, size_t n, uint8_t *out) {
   size_t i = 0, o = 0;
   while (i < n) {
@@ -81,6 +117,8 @@ inline size_t packBits(const uint8_t* in,size_t n,uint8_t* out) {
 inline size_t packBitsSize(const uint8_t* in,size_t n) {
   return packBitsImpl<false>(in,n,nullptr);
 }
+
+#endif
 
 // Pack exactly the same black bits as the scalar reference. No extra
 // staging buffers: direct input, one output write per group of 8 pixels.
