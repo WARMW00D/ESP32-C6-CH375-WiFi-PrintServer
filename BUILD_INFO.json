@@ -7,14 +7,14 @@
       "commit": "d514fc3beae85dd4c2b19781b93faa47bd6e996f"
     }
   },
-  "scope": "Automatic PJL capabilities and cached SNMP discovery; existing print backends unchanged",
-  "hardware_tested": false,
-  "version": "V0.2.23",
-  "maintenance": "compatibility-source-release",
+  "scope": "C6 lossless streaming acceleration and compile cleanup; no feature removal",
+  "hardware_tested": true,
+  "version": "V0.2.24",
+  "maintenance": "stable-source-release",
   "firmware_binaries_included": false,
   "latest_firmware_build_verified": false,
-  "verification": "Native parser/SNMP fixtures; CH375 hardware validation and full firmware build pending. Prior V0.2.22 print engine unchanged.",
+  "verification": "WARMW00D Arduino C6 build: flash 2001656 B, globals 112032 B. HP CP2025 600 dpi RGB IPP USB transfer successful: PCL5 50.869 s, PCL XL 70.222 s, PS 56.242 s; output sizes unchanged. Native A/B and IPP framing tests passed. RAW/LPR, BLE and SNMP regression not independently re-tested on this release. No independently built firmware or binary included.",
   "host_tests_passed": true,
   "build_verified": false,
-  "user_hardware_validation": null
+  "user_hardware_validation": "2026-12-22"
 }

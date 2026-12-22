@@ -2,7 +2,9 @@
 
 See [C6_LOSSLESS_TEST.md](C6_LOSSLESS_TEST.md) for the final C6 lossless test, memory limits and fallback. Future feature development targets ESP32-S3 only.
 
-## Version — V0.2.23
+## Version — V0.2.24
+
+**Stable source release:** V0.2.24 ports memory-neutral S3 raster improvements, removes release-only profiling work, and shares the Flate encoder. All existing features retained. [Test and size audit](C6_STREAM_ACCEL_TEST.md).
 
 SNMP discovery: PJL capabilities are queried 5 seconds after USB attach; cached memory, trays, languages, page count and available supplies are exposed to Windows. Disable automatic queries in Printer capabilities. Unknown values are not fabricated. New CH375B implementation is not yet hardware-validated. [PJL/SNMP](CAPABILITIES_TEST.md).
 
@@ -17,11 +19,11 @@ See [SMART_HOME_TEST.md](SMART_HOME_TEST.md). IPP exposes cached supplies and st
 
 🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
-## Status — V0.2.23
+## Status — V0.2.24
 
 [Mode 3 benchmark and compatibility checks](FAST_BUS_TEST.md).
 
-Color and monochrome IPP/AirPrint raster printing on a USB printer, quiet status, and Windows IPP printing have been tested by WARMW00D on earlier test builds. Adaptive lossless PCL Mode 2/3, real USB identity and fast CH375 parallel burst writing are included. V0.2.21 successfully transferred 600 dpi color IPP jobs in all three languages and RAW jobs; V0.2.22 Auto selection of PCL 5 was confirmed. User-validated source release; no prebuilt binary. [Benchmark results](C6_LOSSLESS_TEST.md). Future features target S3 only. [PC testing instructions](AIRPRINT_TEST.md).
+Color and monochrome IPP/AirPrint raster printing on a USB printer, quiet status, and Windows IPP printing have been tested by WARMW00D on earlier test builds. Adaptive lossless PCL Mode 2/3, real USB identity and fast CH375 parallel burst writing are included. V0.2.21 successfully transferred 600 dpi color IPP jobs in all three languages and RAW jobs; V0.2.22 Auto selection of PCL 5 was confirmed. V0.2.24 was built and tested by WARMW00D on a C6 + CH375B with HP CP2025: all three 600 dpi RGB IPP jobs completed USB transfer; flash 2,001,656 B, global variables 112,032 B. RAW/LPR, BLE and SNMP were not separately re-tested on this release. No prebuilt binary. [Benchmark results](C6_LOSSLESS_TEST.md). Future features target S3 only. [PC testing instructions](AIRPRINT_TEST.md).
 
 ### Limitations
 

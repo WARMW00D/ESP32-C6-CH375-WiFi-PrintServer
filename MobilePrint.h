@@ -113,8 +113,10 @@ class Server {
   bool canPrint() const { return language_!=OutputLanguage::None && ready_(); }
   uint8_t docRx_[4096];
   size_t rxPos_ = 0, rxLen_ = 0;
+#if PRINTSERVER_DEBUG
   uint64_t rxUs_ = 0, drainUs_ = 0;
   uint32_t rxReads_ = 0;
+#endif
   bool air_ = true, color_ = false, duplex_ = true, advertised_ = false;
   std::string uuid() const {
     String mac = WiFi.macAddress(); mac.replace(":", ""); mac.toLowerCase();
@@ -131,7 +133,10 @@ class Server {
     return Ok;
   }
   void prepareRaster(const Request &q) {
-    rxPos_ = rxLen_ = 0; rxUs_ = drainUs_ = 0; rxReads_ = 0;
+    rxPos_ = rxLen_ = 0;
+#if PRINTSERVER_DEBUG
+    rxUs_ = drainUs_ = 0; rxReads_ = 0;
+#endif
     raster_.reset(); raster_.setLanguage(language_,usePjl_); raster_.setDuplex(q.sides.c_str());
     raster_.setColor(color_ && q.color != "monochrome");
     raster_.setFormat(q.format == "image/urf");
@@ -392,9 +397,13 @@ class Server {
       if (available <= 0) return -1;
       size_t take = size_t(available);
       if (take > sizeof(docRx_)) take = sizeof(docRx_);
+#if PRINTSERVER_DEBUG
       uint32_t t = micros();
+#endif
       int got = s.client.read(docRx_, take);
+#if PRINTSERVER_DEBUG
       rxUs_ += uint32_t(micros()-t); ++rxReads_;
+#endif
       if (got <= 0) return -1;
       rxPos_ = 0; rxLen_ = size_t(got);
     }
@@ -466,7 +475,9 @@ class Server {
       Serial.printf("[IPP] PCL5 cropped bands=%u; bands=%u; rows Raw=%u Mode2=%u Mode3=%u blank skipped=%u buffer=%u\n",
                   unsigned(raster_.rawAllocatedBytes()!=0),unsigned(raster_.bands()),unsigned(raster_.pclRawRows()),
                   unsigned(raster_.mode2Rows()),unsigned(raster_.mode3Rows()),unsigned(raster_.whiteRows()),unsigned(raster_.rawAllocatedBytes()));
-    if(PRINTSERVER_DEBUG) Serial.printf("[IPP] Buffered socket reads=%u, read=%llu ms; raster drain (incl. USB)=%llu ms\n", unsigned(rxReads_), (unsigned long long)(rxUs_/1000), (unsigned long long)(drainUs_/1000));
+#if PRINTSERVER_DEBUG
+    Serial.printf("[IPP] Buffered socket reads=%u, read=%llu ms; raster drain (incl. USB)=%llu ms\n", unsigned(rxReads_), (unsigned long long)(rxUs_/1000), (unsigned long long)(drainUs_/1000));
+#endif
     Response r(s.request); appendJob(r, *j); releaseActive(); respond(s, r);
   }
   void service(Slot &s) {
@@ -482,9 +493,13 @@ class Server {
     for (unsigned budget = 0; budget < 16384 && s.used; ++budget) {
       // Pending raster rows are output even when the sender is waiting for a response.
       if (s.accepted && raster_.pending()) {
+#if PRINTSERVER_DEBUG
         uint32_t t = micros();
+#endif
         bool drained = raster_.drain();
+#if PRINTSERVER_DEBUG
         drainUs_ += uint32_t(micros()-t);
+#endif
         if (!drained) { failActive("aborted-by-system"); status(s, InternalError, "USB transfer failed"); return; }
         s.last = millis();
         if (uint32_t(millis() - started) > 25) return;
@@ -498,6 +513,30 @@ class Server {
         if (s.headers.endsWith("\r\n\r\n")) { if (!parseHeaders(s)) return; }
         continue;
       }
+#if MOBILE_PRINT_STREAM_ACCEL
+      if(s.accepted && s.parser.done() && rxPos_<rxLen_) {
+        const size_t framed=s.chunked?s.chunkLeft:s.remaining;
+        size_t take=rxLen_-rxPos_;
+        if(take>framed)take=framed;
+        if(take>16384-budget)take=16384-budget;
+        if(take) {
+          if(take>134217728UL-s.bodyBytes){httpError(s,"413 Payload Too Large");return;}
+          size_t used=0;
+          bool ok=raster_.feedBlock(docRx_+rxPos_,take,used);
+          rxPos_+=used;s.bodyBytes+=used;s.last=millis();
+          if(s.chunked){s.chunkLeft-=used;if(!s.chunkLeft)s.chunkCR=true;}
+          else s.remaining-=used;
+          if(!ok){
+            Serial.printf("[IPP] Raster error: %s\n",raster_.error());
+            const bool usb=raster_.usbError();
+            failActive(usb?"aborted-by-system":"document-format-error");
+            status(s,usb?InternalError:BadRequest,usb?"USB transfer failed":"Unsupported or malformed raster");return;
+          }
+          budget+=used-1; // loop increment accounts for the last consumed byte
+          continue;
+        }
+      }
+#endif
       int b = bodyByte(s);
       if (b == -1) break;
       if (b == -3) { httpError(s, "400 Bad Request"); return; }

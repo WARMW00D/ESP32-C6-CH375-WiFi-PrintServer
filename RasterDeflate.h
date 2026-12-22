@@ -3,6 +3,10 @@
 #include <stddef.h>
 #include <string.h>
 
+#ifndef MOBILE_PRINT_STREAM_ACCEL
+#define MOBILE_PRINT_STREAM_ACCEL 1
+#endif
+
 namespace mobileprint {
 // Small bounded zlib encoder (RFC 1950/1951), fixed Huffman + LZ77.
 // Input is a complete <=65535 byte raster band. No heap/ROM API dependency;
@@ -29,6 +33,64 @@ template<class Sink> bool rasterDeflate(const uint8_t* src,size_t n,size_t strid
   static const uint8_t de[]={0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
   auto slot=[&](size_t p){return (unsigned(src[p])*251u+unsigned(src[p+1])*31u+src[p+2])&2047u;};
   byte(0x78);byte(0x01);put(3,3); // final fixed-Huffman block
+#if MOBILE_PRINT_STREAM_ACCEL
+  for(size_t p=0;p<n && ok;){
+    size_t best=0,dist=0,limit=n-p<258?n-p:258;
+    unsigned currentSlot=0;
+    auto match=[&](size_t d){
+      if(!d||d>p||d>32768||limit<3)return;
+      if(best==limit && d>=dist)return; // cannot beat the length or tie-break
+      if(best>=3 && d>=dist && src[p+best-1]!=src[p+best-1-d])return;
+      if(src[p]!=src[p-d]||src[p+1]!=src[p-d+1]||src[p+2]!=src[p-d+2])return;
+      size_t k=3;while(k<limit && src[p+k]==src[p+k-d])++k;
+      if(k>best || (k==best && d<dist)){best=k;dist=d;}
+    };
+    if(limit>=3){
+      match(1);match(3);match(stride);
+      currentSlot=slot(p);
+      const uint16_t prev=hash[currentSlot];
+      if(prev)match(p-(size_t(prev)-1));
+    }
+    const size_t consumed=best>=3?best:1;
+    if(best>=3){
+      // Binary search the same RFC code ranges (including 258 -> 285).
+      auto code=[](const uint16_t* bases,unsigned hi,size_t value){
+        unsigned lo=0;
+        while(lo<hi){unsigned mid=(lo+hi+1)/2;if(bases[mid]<=value)lo=mid;else hi=mid-1;}
+        return lo;
+      };
+      unsigned l=best<=10?unsigned(best-3):code(lb,28,best);
+      unsigned d=dist<=4?unsigned(dist-1):code(db,29,dist);
+      symbol(257+l);put(unsigned(best-lb[l]),le[l]);
+      put(reverse(d,5),5);put(unsigned(dist-db[d]),de[d]);
+    }else symbol(src[p]);
+    // Rolling three-byte hash: one new source byte per position.
+    // Keep every original table update, including overlapping matches.
+    if(limit>=3 && consumed==1)hash[currentSlot]=uint16_t(p+1);
+    else if(p+2<n){
+      unsigned a=src[p],b=src[p+1];
+      for(size_t q=p;q<p+consumed&&q+2<n;++q){
+        unsigned c=src[q+2];
+        hash[(a*251u+b*31u+c)&2047u]=uint16_t(q+1);
+        a=b;b=c;
+      }
+    }
+    p+=consumed;
+  }
+  symbol(256);if(count)byte(uint8_t(bits));
+  uint32_t a=1,b=0;
+  // Adler-32 reduction after bounded batches, rather than modulo-like
+  // branches per byte. NMAX=5552 keeps both accumulators within uint32_t.
+  for(size_t p=0;p<n;){
+    const size_t end=p+(n-p<5552?n-p:5552);
+    while(end-p>=4){
+      const uint32_t x=src[p],y=src[p+1],z=src[p+2],w=src[p+3];
+      b+=4*a+4*x+3*y+2*z+w;a+=x+y+z+w;p+=4;
+    }
+    while(p<end){a+=src[p++];b+=a;}
+    a%=65521u;b%=65521u;
+  }
+#else
   for(size_t p=0;p<n && ok;){
     size_t best=0,dist=0,limit=n-p<258?n-p:258;
     auto match=[&](size_t d){
@@ -56,6 +118,7 @@ template<class Sink> bool rasterDeflate(const uint8_t* src,size_t n,size_t strid
   symbol(256);if(count)byte(uint8_t(bits));
   uint32_t a=1,b=0;
   for(size_t p=0;p<n;++p){a+=src[p];if(a>=65521)a-=65521;b+=a;if(b>=65521)b-=65521;}
+#endif
   byte(uint8_t(b>>8));byte(uint8_t(b));byte(uint8_t(a>>8));byte(uint8_t(a));
   return ok;
 }

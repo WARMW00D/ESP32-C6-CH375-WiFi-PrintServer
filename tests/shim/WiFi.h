@@ -37,7 +37,7 @@ class String {
 };
 struct Socket {
   std::vector<uint8_t> input, output;
-  size_t pos=0;
+  size_t pos=0, maxRead=SIZE_MAX;
   bool open=true;
 };
 class WiFiClient {
@@ -48,7 +48,7 @@ class WiFiClient {
   explicit operator bool() const { return bool(socket_); }
   int available() const { return socket_ ? int(socket_->input.size()-socket_->pos) : 0; }
   int read() { return available() ? socket_->input[socket_->pos++] : -1; }
-  int read(uint8_t *p,size_t n) { size_t got=std::min(n,size_t(available())); for(size_t i=0;i<got;++i)p[i]=uint8_t(read()); return int(got); }
+  int read(uint8_t *p,size_t n) { size_t got=std::min(std::min(n,size_t(available())),socket_->maxRead); for(size_t i=0;i<got;++i)p[i]=uint8_t(read()); return int(got); }
   bool connected() const { return socket_ && socket_->open; }
   void stop() { if(socket_) socket_->open=false; }
   size_t write(const uint8_t *p,size_t n) { socket_->output.insert(socket_->output.end(),p,p+n); return n; }

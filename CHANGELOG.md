@@ -1,3 +1,14 @@
+## V0.2.24 — 2026-12-22 (stable source release)
+
+- Port direct cached raster feed, repeat expansion, monochrome conversion, count-only RLE and compact Flate optimizations from S3.
+- Share Flate encoder specialization for measuring and replaying; skip release-only profiling operations. No feature or peripheral disabled.
+- Keep C6 heap reserve, buffers, 300/600 dpi, Auto PCL 5 priority, CH375_FAST_BUS=3.
+- Native equivalence and IPP framing tests passed. WARMW00D hardware bench on HP CP2025, 600 dpi RGB IPP: PCL5 70.684 → 50.869 s, PCL XL 89.160 → 70.222 s, PS 83.860 → 56.242 s. Output sizes unchanged. Flash 2,002,032 → 2,001,656 B; globals 112,048 → 112,032 B. Physical page completion is not tracked; RAW/LPR, SNMP and BLE were not separately re-tested on V0.2.24.
+
+## V0.2.23 — automatic PJL capabilities and SNMP discovery
+
+- Cached memory, trays, printer languages, page count and supplies in SNMP; automatic PJL queries when idle.
+
 ## V0.2.22 — 2026-12-20 (stable source release)
 
 - Auto prefers PCL 5 → PCL XL → PostScript according to IEEE 1284 declarations. User benchmarks on V0.2.21: PCL 5 70.7 s, PCL XL 89.2 s, PS 83.9 s (600 dpi color IPP, USB transfer completion).

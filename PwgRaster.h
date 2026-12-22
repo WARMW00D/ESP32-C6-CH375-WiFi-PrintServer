@@ -12,6 +12,9 @@
 #if defined(ARDUINO_ARCH_ESP32)
 #include "esp_heap_caps.h"
 #endif
+#ifndef MOBILE_PRINT_STREAM_ACCEL
+#define MOBILE_PRINT_STREAM_ACCEL 1
+#endif
 #ifndef MOBILE_PRINT_C6_HEAP_RESERVE
 #define MOBILE_PRINT_C6_HEAP_RESERVE 49152u
 #endif
@@ -48,14 +51,14 @@ inline uint32_t be32(const uint8_t *p) {
 // PCL compression method 2 (TIFF PackBits). Control byte 0..127 means
 // 1..128 literal bytes follow; 129..255 means repeat the next byte
 // 257-control times (2..128). Output never exceeds n + ceil(n / 128).
-inline size_t packBits(const uint8_t *in, size_t n, uint8_t *out) {
+template<bool Emit> inline size_t packBitsImpl(const uint8_t *in, size_t n, uint8_t *out) {
   size_t i = 0, o = 0;
   while (i < n) {
     size_t run = 1;
     while (i + run < n && run < 128 && in[i + run] == in[i]) ++run;
     if (run >= 2) {
-      out[o++] = uint8_t(257 - run);
-      out[o++] = in[i];
+      if (Emit) { out[o] = uint8_t(257 - run); out[o+1] = in[i]; }
+      o += 2;
       i += run;
       continue;
     }
@@ -66,11 +69,58 @@ inline size_t packBits(const uint8_t *in, size_t n, uint8_t *out) {
       if (i + 2 < n && in[i] == in[i + 1] && in[i] == in[i + 2]) break;
       ++i; ++len;
     }
-    out[o++] = uint8_t(len - 1);
-    memcpy(out + o, in + start, len);
-    o += len;
+    if (Emit) { out[o] = uint8_t(len - 1); memcpy(out + o + 1, in + start, len); }
+    o += 1 + len;
   }
   return o;
+}
+
+inline size_t packBits(const uint8_t* in,size_t n,uint8_t* out) {
+  return packBitsImpl<true>(in,n,out);
+}
+inline size_t packBitsSize(const uint8_t* in,size_t n) {
+  return packBitsImpl<false>(in,n,nullptr);
+}
+
+// Pack exactly the same black bits as the scalar reference. No extra
+// staging buffers: direct input, one output write per group of 8 pixels.
+inline void rasterMonoBits(const uint8_t* src,uint8_t* dst,uint32_t width,
+                           uint32_t margin,uint32_t row,uint32_t depth,bool deviceK) {
+  static const uint8_t bayer[4][4]={{0,8,2,10},{12,4,14,6},{3,11,1,9},{15,7,13,5}};
+  uint32_t x=0;
+#if MOBILE_PRINT_STREAM_ACCEL
+  if(depth==1) {
+    const unsigned shift=margin&7u;
+    const uint8_t* p=src+(margin>>3);
+    const uint8_t polarity=deviceK?0:255;
+    for(;width-x>=8;x+=8,++p) {
+      // The next byte is read only when eight valid source bits straddle it.
+      const uint8_t bits=shift?uint8_t((unsigned(p[0])<<shift)|(p[1]>>(8-shift))):p[0];
+      dst[x>>3]=bits^polarity;
+    }
+  }else {
+    const uint8_t* p=src+margin;
+    const uint8_t* t=bayer[row&3u];
+    const unsigned a=t[margin&3u]*16u+8u,b=t[(margin+1)&3u]*16u+8u;
+    const unsigned c=t[(margin+2)&3u]*16u+8u,d=t[(margin+3)&3u]*16u+8u;
+    for(;width-x>=8;x+=8,p+=8) {
+      dst[x>>3]=uint8_t((unsigned(p[0]<a)<<7)|(unsigned(p[1]<b)<<6)|
+                        (unsigned(p[2]<c)<<5)|(unsigned(p[3]<d)<<4)|
+                        (unsigned(p[4]<a)<<3)|(unsigned(p[5]<b)<<2)|
+                        (unsigned(p[6]<c)<<1)|unsigned(p[7]<d));
+    }
+  }
+  if(x==width)return;
+  dst[x>>3]=0; // unused trailing bits must be zero before polarity inversion
+#else
+  memset(dst,0,(width+7)/8);
+#endif
+  for(;x<width;++x) {
+    const uint32_t pos=x+margin;
+    const bool bit=depth==1 ? (((src[pos>>3]&(0x80u>>(pos&7u)))!=0)==deviceK)
+                            : src[pos]<unsigned(bayer[row&3u][pos&3u])*16u+8u;
+    if(bit)dst[x>>3]|=uint8_t(0x80u>>(x&7u));
+  }
 }
 
 // PCL method 3: replace up to 8 bytes relative to the preceding row.
@@ -208,12 +258,55 @@ class PwgRaster {
         } else {
           pixel_[pixelPos_++] = byte;
           if (pixelPos_ == pixelBytes_) {
+#if MOBILE_PRINT_STREAM_ACCEL
+            const size_t count=size_t(run_)*pixelBytes_;
+            uint8_t* dst=rowData_+rowPos_;
+            if(pixelBytes_==1 || (pixel_[0]==pixel_[1] && pixel_[1]==pixel_[2]))memset(dst,pixel_[0],count);
+            else { // Replicate an RGB pattern by doubling non-overlapping spans.
+              memcpy(dst,pixel_,pixelBytes_);
+              for(size_t done=pixelBytes_;done<count;){
+                size_t n=(count-done<done)?count-done:done;
+                memcpy(dst+done,dst,n);done+=n;
+              }
+            }
+            rowPos_+=count;run_=0;
+#else
             for (; run_; --run_) { memcpy(rowData_ + rowPos_, pixel_, pixelBytes_); rowPos_ += pixelBytes_; }
+#endif
           }
         }
         if (!run_) state_ = rowPos_ == bytesPerLine_ ? Emit : Control;
         break;
       case Emit: return fail("Decoder must drain before input");
+    }
+    return true;
+  }
+
+  // Consume up to the next emitted row. Literal RGB/gray packets are copied
+  // directly from the existing input queue; no allocation or new staging.
+  // On error consumed includes the byte rejected by the scalar parser.
+  bool feedBlock(const uint8_t* data,size_t n,size_t& consumed) {
+    consumed=0;
+    if(error_)return false;
+    while(consumed<n&&!pending()) {
+#if MOBILE_PRINT_STREAM_ACCEL
+      if(state_==Value && literal_) {
+        const size_t remaining=size_t(run_)*pixelBytes_-pixelPos_;
+        const size_t take=remaining<n-consumed?remaining:n-consumed;
+        memcpy(rowData_+rowPos_,data+consumed,take);
+        rowPos_+=take;inputBytes_+=take;consumed+=take;
+        const size_t left=remaining-take;
+        if(!left) {
+          run_=0;pixelPos_=0;state_=rowPos_==bytesPerLine_?Emit:Control;
+        }else if(pixelBytes_==1) {
+          run_=uint16_t(left);pixelPos_=0;
+        }else {
+          run_=uint16_t((left+2)/3);pixelPos_=uint8_t(size_t(run_)*3-left);
+        }
+        continue;
+      }
+#endif
+      if(!feed(data[consumed++]))return false;
     }
     return true;
   }
@@ -238,22 +331,7 @@ class PwgRaster {
         }
       } else {
       const size_t count = (outWidth + 7) / 8;
-      memset(bits_, 0, count);
-      static const uint8_t bayer[4][4] = {
-        {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}
-      };
-      for (uint32_t x = 0; x < outWidth; ++x) {
-        const uint32_t src = x + margin_;
-        bool black;
-        if (depth_ == 1) {
-          bool bit = (rowData_[src / 8] & (0x80 >> (src & 7))) != 0;
-          black = colorSpace_ == 3 ? bit : !bit; // DeviceK vs sGray
-        } else {
-          uint8_t gray = rowData_[src];
-          black = gray < uint8_t(bayer[row_ & 3][src & 3] * 16 + 8);
-        }
-        if (black) bits_[x / 8] |= 0x80 >> (x & 7);
-      }
+      rasterMonoBits(rowData_,bits_,outWidth,margin_,row_,depth_,colorSpace_==3);
       if (language_ != OutputLanguage::Pcl5) {
         // Both PS DeviceGray and the XL indexed palette use 0=black, 1=white.
         for(size_t i=0;i<count;++i) bits_[i]^=255;
@@ -578,7 +656,8 @@ class PwgRaster {
     size_t bytes=rb;
     uint8_t mode=0;
 #if MOBILE_PRINT_COLOR_DELTA
-    if(seedValid_ && memcmp(seed_,row,rb)==0) {
+    const bool identical=seedValid_ && memcmp(seed_,row,rb)==0;
+    if(identical) {
       // Common for white/gradient rows. Avoid scanning/compressing twice.
       packed_[0]=0;packed_[1]=row[0];mode=3;bytes=2;
     }else {
@@ -602,7 +681,8 @@ class PwgRaster {
       if(!text(mode==0?"\033*b0M":mode==2?"\033*b2M":"\033*b3M"))return false;
       colorMode_=mode;
     }
-    memcpy(seed_,row,rb);seedValid_=true;
+    if(!MOBILE_PRINT_STREAM_ACCEL || !identical)memcpy(seed_,row,rb);
+    seedValid_=true;
 #else
     mode=2;bytes=packBits(row,rb,packed_);
 #endif
@@ -648,9 +728,21 @@ class PwgRaster {
     return false;
 #endif
   }
+#if MOBILE_PRINT_PS_FLATE
+  // Keep one encoder specialization for measuring/storing and replaying.
+  // C6 flash is limited; avoid cloning the whole Flate encoder for two sinks.
+  __attribute__((noinline)) bool psEncodeFlate(size_t rb,uint16_t* hash,size_t rleSize,size_t& zsize,bool replay) {
+    return rasterDeflate(rawBand_,size_t(rawRows_)*rb,rb,hash,[&](uint8_t c){
+      if(replay)return psAscii85(&c,1);
+      if(zsize+1>=rleSize)return false;
+      if(zsize<sizeof(seed_))seed_[zsize]=c;
+      ++zsize;return true;
+    });
+  }
+#endif
   bool psBand(size_t rb,unsigned x,unsigned w) {
     size_t rleSize=1; // EOD byte
-    for(unsigned y=0;y<rawRows_;++y)rleSize+=packBits(rawBand_+size_t(y)*rb,rb,packed_);
+    for(unsigned y=0;y<rawRows_;++y)rleSize+=MOBILE_PRINT_STREAM_ACCEL ? packBitsSize(rawBand_+size_t(y)*rb,rb) : packBits(rawBand_+size_t(y)*rb,rb,packed_);
     size_t zsize=0;bool flate=false,stored=false;
 #if MOBILE_PRINT_PS_FLATE
     uint16_t* hash=reinterpret_cast<uint16_t*>(rawBand_+rawCapacity_);
@@ -658,11 +750,7 @@ class PwgRaster {
     // for the compressed stream. If it overflows before the RLE limit,
     // count the full stream and replay only when Flate still wins.
     const size_t workCapacity=sizeof(seed_);
-    bool fit=rasterDeflate(rawBand_,size_t(rawRows_)*rb,rb,hash,[&](uint8_t c){
-      if(zsize+1>=rleSize)return false;
-      if(zsize<workCapacity)seed_[zsize]=c;
-      ++zsize;return true;
-    });
+    bool fit=psEncodeFlate(rb,hash,rleSize,zsize,false);
     flate=fit && zsize<rleSize;
     stored=flate && zsize<=workCapacity;
 #endif
@@ -682,7 +770,7 @@ class PwgRaster {
       if(stored) {
         if(!psAscii85(seed_,zsize))return false;
       }else {
-        if(!rasterDeflate(rawBand_,size_t(rawRows_)*rb,rb,hash,[&](uint8_t c){return psAscii85(&c,1);}))return false;
+        if(!psEncodeFlate(rb,hash,rleSize,zsize,true))return false;
         ++psDouble_;
       }
       ++psFlate_;

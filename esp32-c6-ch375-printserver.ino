@@ -1178,10 +1178,6 @@ void updateLed() {
 // Пересчитывает "фоновое" состояние по актуальному факту WiFi+принтера.
 // Вызывается после: подключения к WiFi, изменения состояния принтера,
 // обновления PJL-статуса, завершения задания печати.
-bool pjlStatusIsReady(int code) {
-  return code == 0 || code == 10001 || code == 10003 || code == 10023;
-}
-
 void recomputeIdleLedState() {
   if (WiFi.status() != WL_CONNECTED) return; // о подключении сигнализирует сам connectWiFi()
   if (!printerReady) { currentLedState = LED_STATE_WAITING_PRINTER; return; }
