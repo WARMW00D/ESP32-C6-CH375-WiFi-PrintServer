@@ -249,6 +249,24 @@ Automatic OEM-driver selection is not guaranteed. The Microsoft IPP driver insta
   WPA2-Enterprise networks (e.g. a corporate WiFi with a RADIUS server),
   using an Identity/Username/Password prompt instead of a plain network
   password.
+- **Legacy EAP (TLS 1.0, optional, disabled by default)** — for old RADIUS
+  servers (e.g. Cisco ACS) requiring TLS 1.0 for PEAP/MSCHAPv2.
+  Normal WPA2-Enterprise uses the stock ESP32 core; this is a build-time
+  option, not a portal setting or an automatic fallback.
+  To enable it, install [ChulaWiFi](https://github.com/myelosoft/ChulaWiFi)
+  separately via Arduino IDE's Library Manager or Add .ZIP Library,
+  then uncomment `// #define USE_LEGACY_EAP_TLS` near the top of the sketch
+  and rebuild/upload. The external library is not bundled.
+  Use a library version compatible with the installed Arduino-ESP32 core
+  (upstream lists 3.3.x / 4.0.x); the existing SSID, Identity, Username and
+  Password settings remain unchanged. The Serial Monitor reports the
+  selected EAP TLS client, not the negotiated TLS version.
+  To revert, comment the define again and rebuild/upload.
+  **Security:** TLS 1.0/1.1 are deprecated ([RFC 8996](https://www.rfc-editor.org/rfc/rfc8996)).
+  Use this only temporarily on a trusted legacy network; prefer updating
+  the RADIUS server. The library's own connection helper is not used.
+  ESP32-C6 is not listed among the upstream compile-tested boards;
+  the enabled build and authentication need hardware validation.
 - **Optional portal password** — the whole web interface can be protected
   with an HTTP Basic Auth password (login `admin`). Left blank, the
   portal stays open.

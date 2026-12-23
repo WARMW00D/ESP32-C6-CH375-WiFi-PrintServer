@@ -39,6 +39,13 @@
 // Раскомментируйте, если на плату физически впаян SSD1306:
 // #define ENABLE_OLED_DISPLAY
 
+// Optional legacy WPA2-Enterprise PEAP/TLS 1.0 compatibility (e.g. old Cisco ACS).
+// Disabled by default; install ChulaWiFi separately before enabling.
+// #define USE_LEGACY_EAP_TLS
+#ifdef USE_LEGACY_EAP_TLS
+#include <ChulaWiFi.h>
+#endif
+
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <Preferences.h>
@@ -2758,6 +2765,9 @@ void setup() {
   Serial.begin(115200);
   delay(500);
   Serial.println("\n\n=== ESP32-C6 + CH375B Print Server (параллельный режим) ===");
+#ifdef USE_LEGACY_EAP_TLS
+  Serial.printf("[WiFi] Legacy EAP TLS build: %s\n", ChulaWiFiClass::tlsInfo());
+#endif
 
   pinMode(RESET_BUTTON_PIN, INPUT_PULLUP);
   pinMode(CH375_INT_PIN, INPUT_PULLUP);
