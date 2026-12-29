@@ -1,5 +1,7 @@
 # ESP32-C6-CH375-PrintServer
 
+🇬🇧 English | [🇷🇺 Русский](README_ru.md)
+
 See [C6_LOSSLESS_TEST.md](C6_LOSSLESS_TEST.md) for the final C6 lossless test, memory limits and fallback. Future feature development targets ESP32-S3 only.
 
 ## Version — V0.2.28
@@ -22,8 +24,6 @@ See [SMART_HOME_TEST.md](SMART_HOME_TEST.md). IPP exposes cached supplies and st
 **HP supplies:** manual EWS reads via CH375B are hardware-tested. SSP is preferred, with Device Status fallback and stale-field labels. [Diagnostics](EWS_TEST.md).
 
 > **Quiet diagnostics:** USB GET_PORT_STATUS; separate automatic PJL capabilities queries can be disabled. Manual PJL available in AirPrint/IPP settings. [Test instructions](AIRPRINT_TEST.md).
-
-🇬🇧 English | [🇷🇺 Русский](README_ru.md)
 
 ## Status — V0.2.28
 
